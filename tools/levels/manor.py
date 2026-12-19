@@ -210,7 +210,7 @@ r.fill()
 r.flank('L', 3)
 r.flank('R', 3)
 r.at_wall('FIRE07', fx, r.zb - 45)
-r.put('COFTABLE', 9.5, 60).put('RUG02', 9.5, 80, block=False).put('SOFA', 4, 130, a=90).put('BIGLAMP', 13.4, 250)
+r.put('COFTABLE', 9.5, 60).put('RUG02', 9.5, 80, block=False).put('SOFA', 4, 130, a=270).put('BIGLAMP', 13.4, 250)
 r.put('TT_PIANO2', 22, 60, a=30).put('TT_SAX01', 19.4, 210, a=330).put('TT_CLARINET', 25.4, 235).put('TT_TRUMPET', 21.4, 260)
 r.put('TT_BLKBRD02', 24.8, 335, -101).put('SOFA', 35, 220).put('PLANT1', 28.4, 260)
 
