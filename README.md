@@ -1,3 +1,11 @@
+## ☕ Support my work
+
+If you enjoy my work, consider supporting me on Ko-fi!
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/irafunesto)
+
+---
+
 # TomJerry Recompiled
 
 <!-- retcomm-readme-metrics -->
