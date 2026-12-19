@@ -48,6 +48,12 @@ psxrecomp_add_game_runtime(psx-runtime
     APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/psxrecomp.ico"
     GEN_MARKER "generated/SLES_031.81_dispatch.c"
     GEN_FULL_GLOB "generated/SLES_031.81_full_*.c"
+    # Loads come from the extracted files (plugins/tomjerry_disc_files.c):
+    # the CD speed-ups are not needed, and Fast Loading would also speed the
+    # game up while the music streams.
+    EXCLUDE_BUILTIN_MODS
+        psx.enhancement.cd-speed
+        psx.enhancement.fast-loading
     CODEGEN_SETUP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/codegen_setup.c"
 )
 
@@ -66,4 +72,13 @@ endforeach()
 
 # Game-owned trusted plugin: widescreen mod for Tom and Jerry.
 target_sources(psx-runtime PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/mod_tomjerry_widescreen.c")
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/mod_tomjerry_widescreen.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_disc_files.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_levels.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_unlock.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_native.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_pad.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_book.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_memory.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_60fps.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_online.c")

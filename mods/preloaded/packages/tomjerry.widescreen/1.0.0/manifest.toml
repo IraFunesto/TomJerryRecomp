@@ -18,11 +18,122 @@ group = "Display"
 default_enabled = false
 
 [[feature]]
+id = "sixty-fps"
+name = "60 fps"
+description = "Matches are drawn at 60 pictures a second instead of 30, at the same game speed: characters, objects and the camera get a picture halfway between two steps of the game. Needs the native renderer and 30 fps (NTSC) timing. Menus and videos are unchanged."
+group = "Display"
+default_enabled = false
+
+[[feature]]
 id = "italian-text-fix"
 name = "Italian text fix"
 description = "Shows \"SI\" correctly in the Italian menus. The original text uses an accented I that the game's font does not have, so it appeared as an orange block."
 group = "Fixes"
 default_enabled = true
+
+[[feature]]
+id = "instant-loading"
+name = "Instant loading"
+description = "Loads levels, menus and graphics straight from the extracted game files instead of at CD-ROM speed. Music and videos still play in real time."
+group = "Loading"
+default_enabled = true
+
+[[feature]]
+id = "level-text"
+name = "Levels from text files"
+description = "Each level is written as readable text in tj_data/RESOURCE/LEVELS/LEVELn/LEVELn.txt and the game plays what the text says: move, add or remove furniture."
+group = "Game"
+default_enabled = true
+
+[[feature]]
+id = "allrooms"
+name = "ALLROOMS test level"
+description = "Level 1 in the book becomes ALLROOMS, an unused pre-release test level found on the disc: all 15 rooms of the house in one level, converted to the final format (tj_data/RESOURCE/LEVELS/ALLROOMS.txt)."
+group = "Game"
+default_enabled = false
+
+[[feature]]
+id = "open-house"
+name = "Every door open"
+description = "Every level is played in the whole house: the level's own rooms stay as they are, the doors it keeps closed open, and the rooms behind them come from the other levels. The house plan is the one of ALLROOMS, an unused test level on the disc."
+group = "Game"
+default_enabled = false
+
+[[feature]]
+id = "random-items"
+name = "Random weapons"
+description = "Every level start gives each weapon and item spot of the house a random item, out of all those found in the game. Without it, each level's items are the ones in tj_data/RESOURCE/LEVELS/LEVELn/ITEMS.txt."
+group = "Game"
+default_enabled = false
+
+[[feature]]
+id = "native-renderer"
+name = "Native 3D renderer"
+description = "Rooms and furniture are drawn from the game's models with floating-point positions, perspective-correct textures and a depth buffer, instead of the PS1's integer projection: no wobbling, no warped textures, no polygons sorted wrongly. Works with the Vulkan and OpenGL renderers."
+group = "Display"
+default_enabled = false
+
+[[feature]]
+id = "dpad-movement"
+name = "D-pad movement"
+description = "Move with the d-pad as well as the left stick. Like the ANALOG button of the PS1 pad, done automatically: pressing the d-pad switches the pad to digital, moving the stick switches it back to analog."
+group = "Controls"
+default_enabled = true
+
+[[feature]]
+id = "big-memory"
+name = "No PS1 memory limit"
+description = "The game gets 8 MB of RAM instead of 2 and its memory for levels grows from about 1.5 MB to 6 MB: bigger levels, more furniture and more rooms without running out of memory. Savestates made with this on and off do not load into each other."
+group = "Game"
+default_enabled = true
+
+[[constraint]]
+feature = "random-items"
+kind = "requires_feature"
+requires_feature = "level-text"
+
+[[constraint]]
+feature = "open-house"
+kind = "requires_feature"
+requires_feature = "level-text"
+
+[[constraint]]
+feature = "open-house"
+kind = "requires_feature"
+requires_feature = "instant-loading"
+
+[[constraint]]
+feature = "allrooms"
+kind = "requires_feature"
+requires_feature = "level-text"
+
+[[feature]]
+id = "online"
+name = "Online play"
+description = "Adds ONLINE to the main menu: two players on two PCs, over the internet or a local network (Radmin and Hamachi too). The host is Jerry, the one who joins is Tom. Both need the same version and the same game options."
+group = "Online"
+default_enabled = true
+
+[[feature]]
+id = "unlock-levels"
+name = "All levels open"
+description = "Every level can be picked in the level book from the start, as the game's own cheat does. The book still opens on the page you reached."
+group = "Game"
+default_enabled = true
+
+[[feature]]
+id = "skip-credits"
+name = "No end credits"
+description = "Winning the last level shows its ending and then goes straight back to the level book, instead of starting the long credits, which cannot be skipped. CREDITS in the main menu still plays them."
+group = "Game"
+default_enabled = true
+
+[[feature]]
+id = "pause-menu"
+name = "Hidden pause menu"
+description = "Turns on the game's cheat flag: the pause menu gains level number, player health and a sound-effect test, and all levels open."
+group = "Game"
+default_enabled = false
 
 [[option]]
 feature = "widescreen"
@@ -112,6 +223,84 @@ label = "Off"
 feature = "widescreen"
 id = "tomjerry.widescreen"
 
+[[plugin]]
+feature = "instant-loading"
+id = "tomjerry.files"
+
+[[plugin]]
+feature = "level-text"
+id = "tomjerry.levels"
+
+[[plugin]]
+feature = "level-text"
+id = "tomjerry.book"
+
+[[plugin]]
+feature = "allrooms"
+id = "tomjerry.allrooms"
+
+[[plugin]]
+feature = "open-house"
+id = "tomjerry.openhouse"
+
+[[plugin]]
+feature = "random-items"
+id = "tomjerry.randomitems"
+
+[[plugin]]
+feature = "unlock-levels"
+id = "tomjerry.unlock"
+
+[[plugin]]
+feature = "native-renderer"
+id = "tomjerry.native"
+
+[[option]]
+feature = "online"
+id = "netcode"
+label = "Connection"
+description = "Delay: your buttons arrive a few frames late, as many as the connection needs, and the game never jumps. Rollback: your buttons answer at once, and the game corrects itself when the other player did something unexpected; needs a faster PC. Both players must choose the same."
+group = "Online"
+type = "choice"
+default = "delay"
+
+[[option.choice]]
+value = "delay"
+label = "Delay"
+
+[[option.choice]]
+value = "rollback"
+label = "Rollback"
+
+[[option]]
+feature = "online"
+id = "opponent_view"
+label = "Opponent's view"
+description = "Hidden: each player sees only their own half of the split screen, so nobody knows where the other one is. The host's choice counts for both; it can also be changed in the game's ONLINE menu."
+group = "Online"
+type = "choice"
+default = "shown"
+
+[[option.choice]]
+value = "hidden"
+label = "Hidden"
+
+[[option.choice]]
+value = "shown"
+label = "Shown"
+
+[[plugin]]
+feature = "online"
+id = "tomjerry.online"
+
+[[plugin]]
+feature = "sixty-fps"
+id = "tomjerry.60fps"
+
+[[plugin]]
+feature = "pause-menu"
+id = "tomjerry.pausemenu"
+
 # The floor is a tile grid (87 units per column) drawn by the overlay function
 # at 0x80043634, which only submits columns within centre +-(7 + 2*rows/3) of
 # the followed character. That window matches the 4:3 view, so wider views
@@ -160,3 +349,278 @@ target = "disc_user"
 offset = 320421                 # LBA 156: pause menu "SÌ"
 expected = "cc"
 replace = "49"
+
+[[plugin]]
+feature = "dpad-movement"
+id = "tomjerry.pad"
+
+[[plugin]]
+feature = "big-memory"
+id = "tomjerry.bigmemory"
+
+# big-memory: the two buffers of draw packets, 0x16670 bytes each (0x8003F4D0),
+# become 0x46670: two wide views with everything in sight fill the original.
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 331668                 # 0x8003f4d4 lui hi of a packet buffer's size
+expected = "01 00 04 3c"
+replace = "04 00 04 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 331684                 # 0x8003f4e4 lui hi of a packet buffer's size
+expected = "01 00 04 3c"
+replace = "04 00 04 3c"
+
+# big-memory: GAME.OVL's per-object model slot table (0x8006B890, 239
+# entries) moves to 0x80700000 in the 8 MB RAM with 4096 entries: every
+# access (lui + offset) and the three loop limits. Generated by
+# tools/res/slotpatch.py; plugins/tomjerry_memory.c keeps the heap below it.
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 333092                 # 0x8003fa64 lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 333100                 # 0x8003fa6c slot table +0
+expected = "90 b8 22 94"
+replace = "00 00 22 94"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 333176                 # 0x8003fab8 lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 333184                 # 0x8003fac0 slot table +4
+expected = "94 b8 22 8c"
+replace = "04 00 22 8c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 333880                 # 0x8003fd78 lui hi of the slot table
+expected = "07 80 06 3c"
+replace = "70 80 06 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 333884                 # 0x8003fd7c slot table +0
+expected = "90 b8 c6 24"
+replace = "00 00 c6 24"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 334732                 # 0x800400cc lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 334740                 # 0x800400d4 slot table +0
+expected = "90 b8 23 a4"
+replace = "00 00 23 a4"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 334952                 # 0x800401a8 lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 334960                 # 0x800401b0 slot table +4
+expected = "94 b8 22 ac"
+replace = "04 00 22 ac"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 334976                 # 0x800401c0 lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 334984                 # 0x800401c8 slot table +0
+expected = "90 b8 23 a4"
+replace = "00 00 23 a4"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 335008                 # 0x800401e0 lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 335016                 # 0x800401e8 slot table +4
+expected = "94 b8 24 8c"
+replace = "04 00 24 8c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 335904                 # 0x80040560 lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 335912                 # 0x80040568 slot table +0
+expected = "90 b8 22 84"
+replace = "00 00 22 84"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 335928                 # 0x80040578 lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 335936                 # 0x80040580 slot table +4
+expected = "94 b8 24 8c"
+replace = "04 00 24 8c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 392836                 # 0x8004e3c4 lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 392844                 # 0x8004e3cc slot table +0
+expected = "90 b8 25 94"
+replace = "00 00 25 94"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 393600                 # 0x8004e6c0 lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 393608                 # 0x8004e6c8 slot table +0
+expected = "90 b8 22 94"
+replace = "00 00 22 94"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 394136                 # 0x8004e8d8 lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 394144                 # 0x8004e8e0 slot table +0
+expected = "90 b8 22 94"
+replace = "00 00 22 94"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 440860                 # 0x80059f5c lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 440868                 # 0x80059f64 slot table +0
+expected = "90 b8 25 94"
+replace = "00 00 25 94"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 441224                 # 0x8005a0c8 lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 441232                 # 0x8005a0d0 slot table +0
+expected = "90 b8 25 94"
+replace = "00 00 25 94"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 485132                 # 0x80064c4c lui hi of the slot table
+expected = "07 80 01 3c"
+replace = "70 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 485140                 # 0x80064c54 slot table +0
+expected = "90 b8 22 94"
+replace = "00 00 22 94"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 333928                 # 0x8003fda8 4096 slots instead of 239
+expected = "ef 00 42 2c"
+replace = "00 10 42 2c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 334752                 # 0x800400e0 4096 slots instead of 239
+expected = "ef 00 42 2c"
+replace = "00 10 42 2c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 335964                 # 0x8004059c 4096 slots instead of 239
+expected = "ef 00 42 28"
+replace = "00 10 42 28"
+
+# skip-credits: after the ending of level 15 (0x8004246C) the menu calls the
+# credits and sets the flag that leaves out the level book.
+[[patch]]
+feature = "skip-credits"
+target = "disc_user"
+offset = 75748                  # 0x80042524 jal 0x8004d0f8 (the credits)
+expected = "3e 34 01 0c"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "skip-credits"
+target = "disc_user"
+offset = 75764                  # 0x80042534 sw v0,0x80050e30
+expected = "30 0e 22 ac"
+replace = "00 00 00 00"

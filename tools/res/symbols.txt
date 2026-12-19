@@ -1,0 +1,13 @@
+# address name   (main EXE, libcd and resource loader)
+80017a20 ResInit
+80017b1c ResLoad          # (index, dest or 0, flags) -> pointer
+800179c4 ResEntry
+800179d8 ResSize
+80017cb4 ResReadAsync
+8001a788 CdControl
+8001d41c CdRead
+8001d51c CdReadSync
+8001c4ec CdSearchFile
+8001acec CdPosToInt
+8001abe8 CdIntToPos
+800145d8 Malloc

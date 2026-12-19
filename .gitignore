@@ -85,3 +85,9 @@ starvation_dump.jsonl
 !/catalog_identity.json
 !/disc_probe.json
 !/.recomp.json
+
+# Files extracted from the user's own disc (disc folder, resource tools output)
+/tj_data/
+/tools/res/out/
+/tools/res/png/
+/tools/editor/*.exe

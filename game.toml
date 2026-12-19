@@ -37,16 +37,28 @@ strict = true
 # gameplay overlay. Listing it makes natively compiled overlay shards call the
 # function-entry hook too, not just the interpreter. PutDispEnv lives in the
 # main EXE, so listing it requires regenerating the game C.
-mod_function_entry_funcs = ["0x8004883C", "0x80022788"]   # + libgpu PutDispEnv (main EXE)
+# + libgpu PutDispEnv (main EXE)
+# + libcd CdControl, CdRead, CdReadSync (main EXE): instant loading
+#   (plugins/tomjerry_disc_files.c)
+mod_function_entry_funcs = ["0x80049020", "0x80048A8C", "0x80053354", "0x8006145C", "0x8003F4A0", "0x8005E33C", "0x8005EA20", "0x8003F368", "0x8004883C", "0x80022788", "0x8001A788", "0x8001D41C", "0x8001D51C", "0x80017B1C", "0x8003E7C4",
+                            "0x80042750", "0x800776E0", "0x80077ED8", "0x800785E8", "0x80043634", "0x800142E8", "0x80040254", "0x80040378", "0x80040DC8", "0x8004BCF8", "0x8004C7AC", "0x8004BB14", "0x80062ED4", "0x8005AA38", "0x80045318", "0x80042458", "0x80042984", "0x8005A210", "0x8005D4EC", "0x800589D8", "0x800587DC", "0x80057E84", "0x80057C9C", "0x80055430", "0x8005557C", "0x80058AFC", "0x80058FA0", "0x80055814", "0x80057D74", "0x80042D54", "0x8001FC2C", "0x80045468", "0x80052874", "0x8004C09C", "0x8004F938", "0x8004D0B8", "0x8003D9B4", "0x80050150", "0x80040664", "0x800649C4", "0x80045D24", "0x8004B938", "0x8003EC84", "0x80040A48", "0x800502E4", "0x8003E1C0", "0x8003DB18", "0x80018F2C", "0x8004776C", "0x8004F408", "0x8004F820", "0x800418A0", "0x8004DD30"]  # + ResLoad, GAME.OVL level selector (level texts), FRONTEND.OVL level book (unlock), GAME.OVL model drawer (native renderer), heap init + model name/catalogue lookups (big-memory)
 
 [runtime]
 window_title = "TomJerry Recompiled"
 memcard_dir = "saves"
 overlay_cache = true
+# The disc as extracted files: at the first start the selected image is split
+# into this folder (plain data files, raw XA/STR streams, filesystem sectors;
+# verified sector by sector) and from then on every read comes from the folder
+# -- the image is no longer needed. Loads are served from these files by the
+# plugin (plugins/tomjerry_disc_files.c), so no CD speed-up is needed.
+disc_folder = "tj_data"
 
 [video]
 renderer = "opengl"
+offer_vulkan = true   # Vulkan renderer in the launcher (Settings > Display)
 aspect_ratio = "4:3"
+depth24_trailing_margin = 0   # the 24-bit logos fill the whole width
 
 [controller]
 default_mode = "digital"

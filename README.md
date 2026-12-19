@@ -46,6 +46,19 @@ is drawn smaller so it looks sharper next to the high-resolution game.
 designed for; the PAL release runs at 25 fps and never compensated. Music is
 unchanged. 25 fps PAL remains available.
 
+**60 fps** (off by default, Mods → Display) — two pictures for every step of
+the game, so movement is smoother at the same speed. The original shows one
+picture every two screen refreshes on purpose; forcing it to 60 would only
+make it run twice as fast.
+
+**Online play** — *Online* in the game's own main menu: host a match, or join
+one found on the local network or by address. The host can hide the rival's
+view: each player then sees only their own, in the middle of the screen, and
+has to find the other. If a player leaves or the connection drops, the other
+one goes back to the menu with a message. Both need the same version and the
+same game options; over the internet the host's port 27470 (TCP and UDP) must
+be reachable.
+
 **VSync on high-refresh monitors** — no tearing on 120/144/165 Hz screens
 without G-SYNC or driver tweaks, game speed unchanged.
 
@@ -54,6 +67,89 @@ without G-SYNC or driver tweaks, game speed unchanged.
 - Italian text fix: "SI" in the pause and options menus was an orange block
   (the font has no accented I); it now reads correctly.
 - Netplay disc check fixed for the standard Redump dump.
+
+**Game data as files** — on first start the game extracts your disc into a
+`tj_data` folder and plays from it: every file of the disc as a plain file,
+and the game's big `RESOURCE.RES` archive split into its 239 original files
+(textures, models, levels, music, films) under their own names.
+- **Instant loading**: menus, levels and graphics load from those files at
+  once instead of at CD speed. Music and videos still stream in real time.
+- **Levels as text**: each level is also written as readable text
+  (`tj_data/RESOURCE/LEVELS/LEVELn/LEVELn.txt`) and the game reads it back:
+  move, add or remove furniture and play your version (option "Levels from
+  text files", on by default).
+
+**All levels open** (on by default) — every level can be picked in the level
+book from the start, what the game's own cheat does.
+
+**ALLROOMS test level** (off by default) — an unused pre-release level found
+on the disc, all 15 rooms of the house in one level, made playable as level 1.
+
+**Every door open** (off by default) — every level is played in the whole
+house: the doors a level keeps closed open, and the rooms behind them come
+from the other levels.
+
+**Random weapons** (off by default) — every level start puts a random item,
+out of all those found in the game, on each weapon spot of the house.
+
+**Your own levels** — a level is a folder `tj_data/RESOURCE/LEVELS/NAME` with
+`NAME.txt` (plus `ITEMS.txt` and `PIECES.txt`). The level book shows them after
+its 15 original pages: L1 jumps to them, R1 back. `PAGE.txt` in the folder has
+the page's name and the original level it takes opponent and music from,
+`PREVIEW.png` (or `.jpg`, `.bmp`) its picture. `LEVELS/BOOK.txt` sets their
+order, hides one, or puts one in place of an original. In the editor: type a
+name, *From nothing*, *New room*, link the rooms with *Doors*, drag the
+furniture in, *Cover*, *Save*. The vacuum cleaner and the mower get a route
+round the furniture by themselves; *Route* changes it by hand. *Pieces* builds
+walls (bent ones too), floors, ramps, stairs, blocks and water, which nobody
+can walk through.
+`tools/levels/villa.py` builds a complete 12-room example, and
+`tools/levels/manor.py` a 15-room one out of both games (it needs the Tiny Toon
+import below): its rooms go round in a circle and each has two ways out or more.
+Run the script with Python, then `tjedit --bake NAME`.
+
+*Start: Jerry / Tom* in the editor sets where the two begin (`start jerry|tom
+ROOM X Z` in `PIECES.txt`). With several places for each, every match picks one
+of them, Tom's in Jerry's room or the next one.
+
+To give a level to someone, give them its folder: it goes into their own
+`tj_data/RESOURCE/LEVELS`. The editor alone is not enough, it needs the
+`tj_data` folder the game makes from your disc at its first start.
+
+**Doorways** — with the native renderer the real next room is drawn through
+every doorway, at any aspect ratio, instead of the painted backdrop.
+
+**Level editor** — `tjedit.exe`, next to the game in the release (from source, in `tools/editor`: `gcc -O2 -o tjedit.exe
+tjedit.c -mwindows -lopengl32 -lglu32 -lgdi32 -lcomctl32 -lcomdlg32`) edits the level
+files of `tj_data` and shows the rooms as the game does: the game's own
+models and textures, the checkerboard floors, the weapons on their spots.
+Furniture and weapons are added by dragging them from the palette into the
+room and deleted by dragging them onto the red bar; furniture moves by
+dragging it (blocking furniture takes its floor cells along) and turns with
+Q/E. Its random generator builds a new level: rooms swapped for compatible
+versions from the other levels, furniture moved around while every door and
+weapon spot stays reachable, random weapons. It speaks English, Italian,
+French, German, Spanish, Dutch and Danish. Saved levels are played with the
+option "Levels from text files"; delete a level's `LEVELn.txt` and
+`ITEMS.txt` to get the original back.
+
+**Rooms and objects of Tiny Toon** - *Tiny Toon Adventures: Plucky's Big
+Adventure* runs on the same engine. With a disc image of your own, the editor's
+**Tiny Toon...** button (or `tjedit --import-tiny IMAGE.bin`) brings its models
+and rooms in: the objects get a category of their own, **Add a room...** offers
+the whole rooms, and its ladder, dropped on a room, stands against the back wall
+and works as a door (Link from here / Link here). Nothing of it is distributed.
+
+**No end credits** (on by default) — winning the last level goes straight back
+to the level book instead of starting the long credits, which cannot be
+skipped. CREDITS in the main menu still plays them.
+
+**Hidden pause menu** (off by default) — the game's cheat flag: the pause menu
+gains LEVELNUM, PYR 1 HEALTH and PYR 2 HEALTH.
+
+The cheat codes, the unused pre-release level, images and models found on the
+disc, and tools to export them are described in
+[docs/HIDDEN_CONTENT.md](docs/HIDDEN_CONTENT.md).
 
 Plus everything psxrecomp provides: high internal resolution, texture
 filtering, save states, netplay with rollback, controller rumble.
@@ -87,6 +183,7 @@ Optional box art under `launcher_assets/img/` may come from
 
 ```bash
 git submodule update --init --recursive
+git -C psxrecomp apply ../patches/psxrecomp-tomjerry.patch   # disc folder, archive split, mod API
 ./psxrecomp/tools/ci/build_emitters.sh
 python3 psxrecomp/psxrecomp_cli.py generate \
   --config game.toml --project-root . --disc disc/<your>.cue

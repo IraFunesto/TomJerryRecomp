@@ -1,3 +1,6 @@
+#include <math.h>
+#include "cpu_state.h"
+#include "tomjerry_state.h"
 #include <stdio.h>
 #include <string.h>
 #include "cpu_state.h"
@@ -15,6 +18,18 @@
  * optional 8-byte DR_TPAGE and then a 20-byte SPRT at the primitive cursor and
  * links them into the OT. Scenery sprites (the skirting-board row) use another
  * path, so tagging here moves only the HUD. */
+#define HUD_ICON_FN     0x80048A8Cu   /* the counters of levels 5, 10, 15 */
+#define HUD_ICON_W0     0x3C028007u   /* lui v0,0x8007 */
+#define GOAL_FN         0x80053354u   /* draws a goal icon in the room */
+#define GOAL_W0         0x3C028007u   /* lui v0,0x8007 */
+#define EFFECT_FN       0x8006145Cu   /* (pos, half width, picture, colour) */
+#define EFFECT_W0       0x27BDFFD0u   /* addiu sp,sp,-48 */
+#define EFFECT_RA_WAKE  0x800627ECu
+#define EFFECT_RA_Z     0x800628CCu
+#define PACKETS_FN      0x8003F4A0u   /* (n): starts filling packet buffer n */
+#define PACKETS_W0      0x3084FFFFu   /* andi a0,a0,0xffff */
+#define PACKETS         0x8006B2C0u   /* the two buffers */
+#define STEP_COUNTER    0x8006B104u   /* game steps since the match began */
 #define HUD_SPRITE_FN   0x8004883Cu
 #define HUD_SPRITE_W0   0x27BDFFC8u   /* addiu sp,sp,-56 */
 #define HUD_SPRITE_W1   0xAFB20018u   /* sw s2,24(sp)    */
@@ -42,11 +57,14 @@ static int s_force_ntsc_timing = 0;
  * guest rate (within 2%); on a 120/144/165 Hz panel it presents unsynced and
  * fast motion tears. Like DuckStation, keep the swap synced anyway: the
  * runtime's wall-clock pacer still holds the game at 60 fps and every frame
- * waits for the next panel refresh. OpenGL only (gpu_gl_renderer.c; a no-op
- * without a GL context). Not part of the mod API, but this trusted plugin is
+ * waits for the next panel refresh. Both renderers (a no-op without their
+ * context); Vulkan playing online does not wait, but does not tear either. Not part of the mod API, but this trusted plugin is
  * linked into the same executable and VBlank callbacks run on the thread
  * that owns the GL context, right before it presents. */
 extern void gl_renderer_set_swap_interval(int interval);
+extern void vk_renderer_force_present(int mode);
+extern int vk_renderer_present_mode(void);
+int tj_online_playing(void);
 #define VSYNC_REASSERT_VBLANKS 60u
 static int s_force_vsync = 0;
 
@@ -61,6 +79,7 @@ static int s_force_vsync = 0;
 #define GATE_IN_MATCH    0x534A5754u   /* "TWJS" */
 #define GATE_HUD_VBLANKS 8u
 static uint32_t s_last_hud_vblank;
+static uint32_t s_last_pause_vblank = 0x80000000u;
 
 /* HUD size option, in percent. 100 keeps the stock SPRT path untouched. */
 static int s_hud_percent = 100;
@@ -171,10 +190,11 @@ static void tag_health_bars(void) {
 /* The game builds a frame every second VBlank into one of two primitive
  * buffers and draws it two or three VBlanks later, but a HUD tag lapses two
  * frames after it is written. Remember each sprite tag and renew it from the
- * VBlank callback for HUD_TAG_VBLANKS. Each buffer is rebuilt four VBlanks
- * after its previous build, so a renewed tag lapses before a later frame can
- * reuse the address for scenery. */
-#define HUD_TAG_SLOTS   64u
+ * VBlank callback for HUD_TAG_VBLANKS. A buffer about to be filled again
+ * loses its tags (packets_filter): at 60 fps that is two VBlanks after its
+ * previous build, and an effect's packet that landed where a HUD icon had
+ * been was pushed to the screen's edge with it. */
+#define HUD_TAG_SLOTS   128u
 #define HUD_TAG_VBLANKS 3u
 
 static struct {
@@ -193,6 +213,20 @@ static void remember_hud_tag(uint32_t packet, int edge) {
     psx_mod_tag_hud_primitive(packet, edge);
 }
 
+static int packets_filter(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    if (psx_mod_read_word(PACKETS_FN) != PACKETS_W0) return 0;
+    const uint32_t base = psx_mod_read_word(PACKETS + 4u * (cpu->gpr[4] & 1u)) & 0x00FFFFFFu;
+    if (base < 0x10000u) return 0;
+    const uint32_t size = psx_mod_read_word((base | 0x80000000u) - 4u) & 0x00FFFFFFu;   /* the heap's word */
+    for (uint32_t i = 0; i < HUD_TAG_SLOTS; ++i) {
+        if (!s_hud_tags[i].packet || (s_hud_tags[i].packet & 0x00FFFFFFu) - base >= size) continue;
+        psx_mod_tag_hud_primitive(s_hud_tags[i].packet, 0);
+        s_hud_tags[i].packet = 0;
+    }
+    return 0;
+}
+
 /* ---- DrawHudSprite ----------------------------------------------------- */
 
 /* libgpu AddPrim: link packet p in front of the OT slot. */
@@ -206,8 +240,12 @@ static void add_prim(uint32_t ot, uint32_t p) {
  * POLY_FT4 so the sprite can be drawn smaller (a SPRT is always 1:1). The
  * texture-page bookkeeping is reproduced exactly: the DR_TPAGE, its value
  * and its OT position are what the game's later sprites rely on. */
+#define ICON_BLEND  1u   /* half transparent */
+#define ICON_FLIP_X 2u
+#define ICON_FLIP_Y 4u
+#define ICON_CENTRE 8u   /* (x, y) is the middle, not the corner */
 static void draw_hud_sprite_scaled(int32_t x, int32_t y, uint32_t index,
-                                   uint32_t colour) {
+                                   uint32_t colour, uint32_t flags) {
     uint32_t e = psx_mod_read_word(SPRITE_TABLE) + 16u * (index & 0xFFFFu);
     uint32_t tx = psx_mod_read_half(e + 0u);
     uint32_t ty = psx_mod_read_half(e + 2u);
@@ -235,6 +273,7 @@ static void draw_hud_sprite_scaled(int32_t x, int32_t y, uint32_t index,
     }
 
     int edge = hud_edge_for_x(x);
+    if (flags & ICON_CENTRE) { x -= w >> 1; y -= h >> 1; }
     int32_t x0 = scale_x(x, edge), y0 = scale_y(y);
     /* A quad's far UV is the texel edge, not the last texel: u + w maps the
      * whole sprite. A sprite that ends on the page edge (u + w == 256) cannot
@@ -245,6 +284,8 @@ static void draw_hud_sprite_scaled(int32_t x, int32_t y, uint32_t index,
     if (u1 > 0xFFu) { qw -= (int32_t)(u1 - 0xFFu); u1 = 0xFFu; }
     if (v1 > 0xFFu) { qh -= (int32_t)(v1 - 0xFFu); v1 = 0xFFu; }
     int32_t x1 = scale_x(x + qw, edge), y1 = scale_y(y + qh);
+    if (flags & ICON_FLIP_X) { int32_t t = x0; x0 = x1; x1 = t; }
+    if (flags & ICON_FLIP_Y) { int32_t t = y0; y0 = y1; y1 = t; }
     uint32_t clut = ((uint32_t)cy << 6) | (((uint32_t)cx >> 4) & 0x3Fu);
     uint32_t page = tpage | (((uint32_t)depth & 3u) << 7);
     uint32_t xy0 = ((uint32_t)y0 << 16) | ((uint32_t)x0 & 0xFFFFu);
@@ -257,7 +298,7 @@ static void draw_hud_sprite_scaled(int32_t x, int32_t y, uint32_t index,
                    ((uint32_t)psx_mod_read_byte(colour + 1u) << 8) |
                    ((uint32_t)psx_mod_read_byte(colour + 2u) << 16);
     psx_mod_write_byte(p + 3u, 9);
-    psx_mod_write_word(p + 4u, 0x2C000000u | rgb);   /* textured quad, opaque */
+    psx_mod_write_word(p + 4u, (flags & ICON_BLEND ? 0x2E000000u : 0x2C000000u) | rgb);   /* textured quad */
     psx_mod_write_word(p + 8u, xy0);
     psx_mod_write_word(p + 12u, (clut << 16) | (v << 8) | u);
     psx_mod_write_word(p + 16u, xy1);
@@ -369,6 +410,66 @@ static void tomjerry_put_disp_env_entry(struct CPUState* cpu, uint32_t address) 
     }
 }
 
+/* ---- the closing circle ---------------------------------------------------- */
+
+/* Leaving a match, 0x8005E33C copies the last picture to both frame buffers
+ * and closes a ring of 32 shaded quads on it, frame after frame: each quad's
+ * inner corners (no darkening) go from the outer ones (full) to the centre.
+ * The outer ones are an ellipse made for 4:3. No icons are drawn meanwhile:
+ * the picture must stay the match's wide one (the gate above), and the outer
+ * corners go on a circle round the whole picture, whatever its shape.
+ * 0x8005EA20 (progress 0-4096, quads as made, quads to draw, centre x; y on
+ * the stack) places a frame's corners; 0x8003F368 then clears the screen. */
+#define FN_CLOSE        0x8005E33Cu
+#define FN_CLOSE_W0     0x27BDFFC0u   /* addiu sp,sp,-64 */
+#define FN_CLOSE_RING   0x8005EA20u
+#define FN_CLOSE_END    0x8003F368u
+#define PIXEL_SHAPE     0.625f        /* 512 x 240 on a 4:3 screen: a pixel's width / height */
+#define VIEWS_BLOCK     0x8006B4D8u   /* DISPENV x2, DRAWENV x2 x2, +552 buffer index */
+#define LEAVE_FLAG      0x800653B4u   /* 1: the match ends */
+static int s_closing, s_leaving, s_left;   /* s_left: closed, the loading follows */
+
+static int close_filter(struct CPUState* cpu, uint32_t address) {
+    (void)cpu; (void)address;
+    s_closing = psx_mod_read_word(FN_CLOSE) == FN_CLOSE_W0;
+    if (!s_closing) return 0;
+    /* The circle closes over the two buffers in turn: start from the same
+     * picture in both (their DISPENV, 20 bytes each, y in the upper half): the
+     * one on screen. Left from the pause, that is a stale redraw with a letter
+     * of the menu in it; the other one still has the pause as it was seen. */
+    const uint32_t shown = psx_mod_read_word(VIEWS_BLOCK + 552u) & 1u;
+    int y = (int)(psx_mod_read_word(VIEWS_BLOCK + 20u * shown) >> 16);
+    if (s_vblank - s_last_pause_vblank < 30u) y = 240 - y;
+    if (y == 0 || y == 240) psx_mod_copy_picture(0, y, 0, 240 - y, 512, 240);
+    return 0;
+}
+static int close_end_filter(struct CPUState* cpu, uint32_t address) {
+    (void)cpu; (void)address;
+    if (s_closing) s_left = 1;
+    s_closing = s_leaving = 0;
+    psx_mod_keep_display(0);
+    return 0;
+}
+static int close_ring_filter(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    if (!s_closing) return 0;
+    tj_online_close_centre(cpu);
+    const int margin = psx_mod_widescreen_x_margin();
+    if (margin <= 0) return 0;
+    const float w = (256.0f + (float)margin) * PIXEL_SHAPE;
+    const float r = sqrtf(w * w + 120.0f * 120.0f) * 1.02f;
+    for (uint32_t i = 0; i < 32u; ++i)
+        for (uint32_t k = 0; k < 2u; ++k) {             /* the two ends of the quad's arc */
+            const float a = (float)(i + k) * (6.2831853f / 32.0f);
+            const uint32_t x = (uint16_t)(int16_t)lrintf(256.0f + r / PIXEL_SHAPE * cosf(a));
+            const uint32_t y = (uint16_t)(int16_t)lrintf(120.0f + r * sinf(a));
+            for (uint32_t c = 0; c < 2u; ++c)           /* inner corner, outer corner */
+                for (uint32_t q = 0; q < 2u; ++q)
+                    psx_mod_write_word(cpu->gpr[5u + q] + 36u * i + 8u + 16u * k + 8u * c, x | y << 16);
+        }
+    return 0;   /* the game moves the inner corners */
+}
+
 static int tomjerry_hud_sprite_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     if (psx_mod_widescreen_x_margin() <= 0) return 0;
@@ -379,7 +480,7 @@ static int tomjerry_hud_sprite_filter(struct CPUState* cpu, uint32_t address) {
 
     if (s_hud_percent < 100) {
         draw_hud_sprite_scaled((int16_t)cpu->gpr[4], (int16_t)cpu->gpr[5],
-                               cpu->gpr[6], cpu->gpr[7]);
+                               cpu->gpr[6], cpu->gpr[7], 0u);
         tag_health_bars();
         return 1;   /* replaces the stock body; return via $ra */
     }
@@ -395,14 +496,122 @@ static int tomjerry_hud_sprite_filter(struct CPUState* cpu, uint32_t address) {
     return 0;   /* stock body draws the sprite */
 }
 
+/* The other icon drawer, with mirroring and transparency: only the five
+ * counters that levels 5, 10 and 15 show instead of the health bar use it.
+ * a0 = {x, y} of the middle, a1 sprite, a2 colour, a3 flags. */
+static int tomjerry_hud_icon_filter(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    if (psx_mod_widescreen_x_margin() <= 0 || !hud_overlay_resident() ||
+        psx_mod_read_word(HUD_ICON_FN) != HUD_ICON_W0) return 0;
+    const int32_t x = (int16_t)psx_mod_read_half(cpu->gpr[4]);
+    const int32_t y = (int16_t)psx_mod_read_half(cpu->gpr[4] + 2u);
+    if (s_hud_percent < 100) {
+        draw_hud_sprite_scaled(x, y, cpu->gpr[5], cpu->gpr[6],
+                               (cpu->gpr[7] & 7u) | ICON_CENTRE);
+        return 1;
+    }
+    const uint32_t cursor = (psx_mod_read_word(PRIM_CURSOR) & 0x00FFFFFFu) | 0x80000000u;
+    if (!ram_address(cursor)) return 0;
+    remember_hud_tag(cursor, hud_edge_for_x(x));
+    remember_hud_tag(cursor + 8u, hud_edge_for_x(x));
+    return 0;
+}
+
+/* Levels 5, 10 and 15: each player's icon in the room, over the place to
+ * bring things to (the pond, the oven, Spike..), an object whose size (+294,
+ * 256 = 1:1) was copied at the start from a record (player +1060) at +8. It
+ * belongs to the HUD: it follows the HUD's size. */
+static int goal_filter(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    if (!hud_overlay_resident() || psx_mod_read_word(GOAL_FN) != GOAL_W0) return 0;
+    const uint32_t o = cpu->gpr[4];
+    const uint32_t who = o == 0x8006C8F0u ? 0x8006CA28u : o == 0x8006C7C0u ? 0x8006CE50u : 0u;
+    const uint32_t from = who ? psx_mod_read_word(who + 1060u) : 0u;
+    if (!ram_address(from)) return 0;
+    psx_mod_write_half(o + 294u, (uint16_t)scale_round((int32_t)psx_mod_read_half(from + 8u)));
+    return 0;
+}
+
+/* Spike's Zs while he sleeps and the "!" when he wakes (level 10): a flat
+ * picture, a1 = half its width in pixels, whatever the distance. They follow
+ * the HUD's size too. Other effects use the same drawer: told by the caller. */
+static int effect_filter(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    const uint32_t ra = cpu->gpr[31];
+    if (s_hud_percent >= 100 || (ra != EFFECT_RA_WAKE && ra != EFFECT_RA_Z) ||
+        !hud_overlay_resident() || psx_mod_read_word(EFFECT_FN) != EFFECT_W0) return 0;
+    int32_t half = scale_round((int32_t)cpu->gpr[5]);
+    half = (half * 4 + 2) / 5;   /* still large beside the rest: a fifth less */
+    cpu->gpr[5] = (uint32_t)half;
+    return 0;
+}
+
+/* WIN!, LOSE! and DRAW!: a quad built at the packet cursor. It is made
+ * smaller round its own middle when the list that draws it is sent. */
+#define BANNER_FN       0x80049020u   /* (x, y, word, ..) ; 28(sp) 1 = the result */
+#define BANNER_W0       0x27BDFFC8u
+static uint32_t s_banner[8];
+static int s_nbanner;
+static int result_filter(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    if (s_hud_percent >= 100 || s_nbanner >= 8 || !hud_overlay_resident() ||
+        psx_mod_read_word(BANNER_FN) != BANNER_W0 || psx_mod_read_word(cpu->gpr[29] + 28u) != 1u) return 0;
+    s_banner[s_nbanner++] = (psx_mod_read_word(PRIM_CURSOR) & 0x00FFFFFFu) | 0x80000000u;
+    return 0;
+}
+static void shrink_results(void) {
+    for (int i = 0; i < s_nbanner; ++i) {
+        const uint32_t p = s_banner[i];
+        if ((psx_mod_read_word(p) >> 24) != 12u || (psx_mod_read_byte(p + 7u) & 0xFCu) != 0x3Cu) continue;
+        for (uint32_t axis = 0; axis < 4u; axis += 2u) {
+            int32_t v[4], mid = 0;
+            for (uint32_t k = 0; k < 4u; ++k) mid += v[k] = (int16_t)psx_mod_read_half(p + 8u + 12u * k + axis);
+            mid /= 4;
+            for (uint32_t k = 0; k < 4u; ++k)
+                psx_mod_write_half(p + 8u + 12u * k + axis, (uint16_t)(int16_t)(mid + scale_round(v[k] - mid)));
+        }
+    }
+    s_nbanner = 0;
+}
+
+/* Starting a match, the game turns the display on before it has drawn
+ * anything: two frames of whatever the menu left in video memory. Show black
+ * until the first step (a few frames; the limit is only a safety). */
+static void hide_undrawn_start(void) {
+    static uint32_t dark;
+    const int undrawn = hud_overlay_resident() && psx_mod_display_width() == 512u &&
+                        psx_mod_read_word(STEP_COUNTER) == 0u;
+    dark = undrawn ? dark + 1u : 0u;
+    psx_mod_hold_dark(undrawn && dark < 60u);
+}
+
 static void tomjerry_hud_vblank(void) {
     ++s_vblank;
+    hide_undrawn_start();
     /* Re-assert periodically: the runtime resets the interval whenever the
      * window changes display or the panel refresh changes. */
     if (s_force_vsync && s_vblank % VSYNC_REASSERT_VBLANKS == 1u)
         gl_renderer_set_swap_interval(1);
+    if (s_force_vsync) vk_renderer_force_present(tj_online_playing() ? 1 : 2);
+    if (s_vblank % VSYNC_REASSERT_VBLANKS == 2u) {
+        static int mode = -1;
+        const int now = vk_renderer_present_mode();
+        if (now != mode) fprintf(stdout, "TOMJERRY VSYNC: Vulkan shows pictures in mode %d (2: one at each refresh)\n", now);
+        mode = now;
+    }
+    if (!hud_overlay_resident() && (s_closing || s_leaving)) {
+        s_closing = s_leaving = 0;
+        psx_mod_keep_display(0);
+    }
     if (hud_overlay_resident()) {
-        int in_match = s_vblank - s_last_hud_vblank <= GATE_HUD_VBLANKS ||
+        /* the pause, and the moment between it and the match (or, leaving it
+         * from the pause, the closing circle): still in the match */
+        if (psx_mod_read_word(PAUSE_MENU_FLAG) == 1u) s_last_hud_vblank = s_last_pause_vblank = s_vblank;
+        if (psx_mod_read_word(LEAVE_FLAG) != 1u) s_left = 0;
+        else if (!s_left && psx_mod_read_word(GATE_WORD) == GATE_IN_MATCH) s_leaving = 1;
+        /* Quitting, the game turns the display off until the circle starts. */
+        psx_mod_keep_display(s_leaving);
+        int in_match = s_leaving || s_closing || s_vblank - s_last_hud_vblank <= GATE_HUD_VBLANKS ||
                        psx_mod_read_word(PAUSE_MENU_FLAG) == 1u;
         uint32_t want = in_match ? GATE_IN_MATCH : 0u;
         if (psx_mod_read_word(GATE_WORD) != want)
@@ -414,6 +623,8 @@ static void tomjerry_hud_vblank(void) {
     if (psx_mod_widescreen_x_margin() <= 0) return;
     for (uint32_t i = 0; i < HUD_TAG_SLOTS; ++i) {
         if (!s_hud_tags[i].packet) continue;
+        /* A frame built before the pause is drawn after it. */
+        if (s_last_pause_vblank == s_vblank) ++s_hud_tags[i].born;
         if (s_vblank - s_hud_tags[i].born > HUD_TAG_VBLANKS) {
             s_hud_tags[i].packet = 0;
             continue;
@@ -437,7 +648,9 @@ static void tomjerry_hud_vblank(void) {
 static int tomjerry_retained_scene(void) {
     if (psx_mod_widescreen_x_margin() <= 0) return PSX_MOD_SCENE_RELEASE;
     if (!hud_overlay_resident()) return PSX_MOD_SCENE_RELEASE;
-    return psx_mod_read_word(PAUSE_MENU_FLAG) == 1u ? PSX_MOD_SCENE_HOLD
+    /* Not while playing: holding at the start would keep the menu's 4:3. */
+    return s_closing || s_leaving || s_vblank - s_last_pause_vblank <= GATE_HUD_VBLANKS ||
+           psx_mod_read_word(PAUSE_MENU_FLAG) == 1u ? PSX_MOD_SCENE_HOLD
                                                      : PSX_MOD_SCENE_RELEASE;
 }
 
@@ -487,14 +700,25 @@ static void tomjerry_widescreen_activate(void) {
     (void)psx_mod_set_fixed_display_aspect(num, den);
     if (fit)
         (void)psx_mod_set_adaptive_display_aspect(0u, 0u);
+    static int hooked;
+    if (!hooked) { hooked = 1; psx_mod_add_linked_list_hook(shrink_results); }
     psx_mod_set_retained_scene_predicate(tomjerry_retained_scene);
 }
 
 PSX_MOD_CONSTRUCTOR(psx_register_tomjerry_widescreen_plugin) {
+    (void)psx_mod_register_function_filter_plugin("tomjerry.widescreen", FN_CLOSE, close_filter);
+    (void)psx_mod_register_function_filter_plugin("tomjerry.widescreen", FN_CLOSE_RING, close_ring_filter);
+    (void)psx_mod_register_function_filter_plugin("tomjerry.widescreen", FN_CLOSE_END, close_end_filter);
     (void)psx_mod_register_activation_plugin(
         "tomjerry.widescreen", tomjerry_widescreen_activate);
     (void)psx_mod_register_function_filter_plugin(
         "tomjerry.widescreen", HUD_SPRITE_FN, tomjerry_hud_sprite_filter);
+    (void)psx_mod_register_function_filter_plugin(
+        "tomjerry.widescreen", HUD_ICON_FN, tomjerry_hud_icon_filter);
+    (void)psx_mod_register_function_filter_plugin("tomjerry.widescreen", GOAL_FN, goal_filter);
+    (void)psx_mod_register_function_filter_plugin("tomjerry.widescreen", EFFECT_FN, effect_filter);
+    (void)psx_mod_register_function_filter_plugin("tomjerry.widescreen", BANNER_FN, result_filter);
+    (void)psx_mod_register_function_filter_plugin("tomjerry.widescreen", PACKETS_FN, packets_filter);
     (void)psx_mod_register_vblank_plugin(
         "tomjerry.widescreen", tomjerry_hud_vblank);
     (void)psx_mod_register_function_entry_plugin(
