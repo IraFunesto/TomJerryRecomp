@@ -119,6 +119,9 @@ To give a level to someone, give them its folder: it goes into their own
 **Doorways** — with the native renderer the real next room is drawn through
 every doorway, at any aspect ratio, instead of the painted backdrop.
 
+**Vulkan** — the renderer is built when the free [Vulkan SDK](https://vulkan.lunarg.com/)
+is installed on the PC that compiles the game; otherwise use OpenGL.
+
 **Level editor** — `tjedit.exe`, next to the game in the release (from source, in `tools/editor`: `gcc -O2 -o tjedit.exe
 tjedit.c -mwindows -lopengl32 -lglu32 -lgdi32 -lcomctl32 -lcomdlg32`) edits the level
 files of `tj_data` and shows the rooms as the game does: the game's own
