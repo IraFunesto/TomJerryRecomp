@@ -1,0 +1,50 @@
+diff --git a/src/common/backends/imgui/launcher_imgui.cpp b/src/common/backends/imgui/launcher_imgui.cpp
+index 4b1316b..ac96436 100644
+--- a/src/common/backends/imgui/launcher_imgui.cpp
++++ b/src/common/backends/imgui/launcher_imgui.cpp
+@@ -9247,7 +9247,10 @@ static void draw_lobby_mods_popup(LauncherModel* m, const LauncherTheme& th,
+                 ImGui::PushID(f.id);
+ 
+                 bool enabled = f.enabled != 0;
+-                if (ImGui::Checkbox("##en", &enabled)) {
++                if (f.locked) ImGui::BeginDisabled();
++                const bool en_clicked = ImGui::Checkbox("##en", &enabled);
++                if (f.locked) ImGui::EndDisabled();
++                if (en_clicked) {
+                     if (mods->feature_enable(mods->ctx, f.package_id, f.id,
+                                              enabled ? 1 : 0)) {
+                         /* Publish immediately: peers must see the host's plan
+@@ -11250,7 +11253,7 @@ static bool set_all_mod_features(LauncherModel* m, bool enabled) {
+         const RecompLauncherCModFeature& feature = features[index];
+         /* A concealed feature keeps whatever its package and saved state
+          * say; the player cannot see it, so a bulk action must not flip it. */
+-        if (launcher_mod_feature_concealed(mods, &feature) ||
++        if (launcher_mod_feature_concealed(mods, &feature) || feature.locked ||
+             (feature.enabled != 0) == enabled)
+             continue;
+         if (!mods->feature_enable(mods->ctx, feature.package_id, feature.id,
+@@ -11445,7 +11448,10 @@ static void draw_mod_features(LauncherModel* m, const LauncherTheme& th) {
+                     ImGui::PushID(feature.id);
+ 
+                     bool enabled = feature.enabled != 0;
+-                    if (ImGui::Checkbox("##enabled", &enabled)) {
++                    if (feature.locked) ImGui::BeginDisabled();
++                    const bool en_clicked = ImGui::Checkbox("##enabled", &enabled);
++                    if (feature.locked) ImGui::EndDisabled();
++                    if (en_clicked) {
+                         if (!mods->feature_enable(
+                                 mods->ctx, feature.package_id, feature.id,
+                                 enabled ? 1 : 0)) {
+diff --git a/src/recomp_launcher.h b/src/recomp_launcher.h
+index 45a4da2..fdbc225 100644
+--- a/src/recomp_launcher.h
++++ b/src/recomp_launcher.h
+@@ -981,6 +981,8 @@ typedef struct RecompLauncherCModFeature {
+      * never reach a shipped build at all -- when one appears here, this is a
+      * local developer build. Appended for ABI stability. */
+     int  channel;
++    /* Always on: no enable checkbox, only its options. Appended. */
++    int  locked;
+ } RecompLauncherCModFeature;
+ 
+ typedef struct RecompLauncherCModOption {

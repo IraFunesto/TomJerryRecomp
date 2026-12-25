@@ -20,7 +20,7 @@ and quality-of-life fixes on top.
 
 | | |
 |---|---|
-| Players | 2 (split screen, netplay) |
+| Players | 1 to 4 (split screen, online) |
 | Region | PAL (Europe) |
 | Publisher | Ubi Soft / NewKidCo |
 | Year | 2000 |
@@ -30,7 +30,9 @@ and quality-of-life fixes on top.
 All enhancements live in the bundled **Tom & Jerry Widescreen** mod package
 (launcher → Mods) and can be switched off.
 
-**Widescreen** (16:9, 21:9, 32:9 or fit to window) — a real wider field of
+The full list of changes is in [CHANGELOG.md](CHANGELOG.md).
+
+**Widescreen** (fit to window, 4:3, 16:9, 21:9 or 32:9) — a real wider field of
 view, not a stretched picture:
 - the whole room is drawn at the screen edges: props, walls and the full
   floor, which the original only built for a 4:3 window around the camera;
@@ -40,7 +42,31 @@ view, not a stretched picture:
   handled cleanly: no leftover images at the sides, menus stay 4:3.
 
 **HUD size** — 100 / 85 / 75 / 65 % (default 75 %): the low-resolution HUD art
-is drawn smaller so it looks sharper next to the high-resolution game.
+is drawn smaller so it looks sharper next to the high-resolution game. Where
+there already is black round the picture, the HUD can stand there instead.
+Options add the health as a percentage, a power-up message that stands still and
+the button icons of PlayStation, Xbox or Nintendo Switch.
+
+**3 and 4 players** — on one PC in split screen, or online. Free for all or in
+teams, in every level. On the TWO PLAYER page L1/R1 change the number of
+players, L2/R2 the rule, Cross picks a character and Square its costume.
+
+**Other characters** — Quackers, Spike and Toodles are playable, with their own
+bodies, and there are 19 costumes among the five characters.
+
+**High-definition textures** — the *HD textures* download of the
+[release page](https://github.com/IraFunesto/TomJerryRecomp/releases/latest) goes
+into `tj_data` (you get `tj_data/HD`). It needs a graphics card with BC7
+textures (any of the last ten years). `tools/hd/make_hd.py` makes the pack from
+your own files.
+
+**Emotes** — the right stick opens a wheel, its click is the character's voice.
+
+**Combos and a new trap** — two quick blows and a third at the right moment; X in
+front of Spike's kennel sets it as a trap.
+
+**Settings inside the game** — the launcher's settings are also in the game's own
+OPTIONS and pause menus, together with a choice of the music.
 
 **Frame rate** — 30 fps on NTSC timing (default), the speed the game was
 designed for; the PAL release runs at 25 fps and never compensated. Music is
@@ -51,12 +77,12 @@ the game, so movement is smoother at the same speed. The original shows one
 picture every two screen refreshes on purpose; forcing it to 60 would only
 make it run twice as fast.
 
-**Online play** — *Online* in the game's own main menu: host a match, or join
+**Online play** — for 2 to 4 players. *Online* in the game's own main menu: host a match, or join
 one found on the local network or by address. The host can hide the rival's
 view: each player then sees only their own, in the middle of the screen, and
 has to find the other. If a player leaves or the connection drops, the other
-one goes back to the menu with a message. Both need the same version and the
-same game options; over the internet the host's port 27470 (TCP and UDP) must
+one goes back to the menu with a message. All need the same version, frame rate
+and level files; everything else is each PC's own. Over the internet the host's port 27470 (TCP and UDP) must
 be reachable.
 
 **VSync on high-refresh monitors** — no tearing on 120/144/165 Hz screens
@@ -155,7 +181,7 @@ disc, and tools to export them are described in
 [docs/HIDDEN_CONTENT.md](docs/HIDDEN_CONTENT.md).
 
 Plus everything psxrecomp provides: high internal resolution, texture
-filtering, save states, netplay with rollback, controller rumble.
+filtering, save states, controller rumble.
 
 ## How to play
 
@@ -165,7 +191,9 @@ filtering, save states, netplay with rollback, controller rumble.
 2. Run `TomJerry_Recompiled.exe` (Python 3 required).
 3. Select your own disc (.cue/.bin) and follow the **Generate & rebuild**
    wizard: the game is compiled on your PC.
-4. Enable **Widescreen** in the launcher's Mods page.
+4. Play. The launcher's Mods page, or OPTIONS in the game, has the settings.
+5. If you like, add the downloads of the release page: the HD textures into
+   `tj_data`, the level *The Villa* into `tj_data/RESOURCE/LEVELS`.
 
 The download contains no game data and no Sony BIOS; OpenBIOS (MIT-licensed)
 is used when you do not provide your own.
@@ -187,6 +215,7 @@ Optional box art under `launcher_assets/img/` may come from
 ```bash
 git submodule update --init --recursive
 git -C psxrecomp apply ../patches/psxrecomp-tomjerry.patch   # disc folder, archive split, mod API
+git -C recomp-ui apply ../patches/recomp-ui-tomjerry.patch
 ./psxrecomp/tools/ci/build_emitters.sh
 python3 psxrecomp/psxrecomp_cli.py generate \
   --config game.toml --project-root . --disc disc/<your>.cue

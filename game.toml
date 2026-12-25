@@ -5,6 +5,7 @@
 name = "TomJerry"
 id = "SLES-03181"
 players = 2
+local_players = 4   # 3 and 4 on one PC (plugins/tomjerry_four.c)
 exe = "disc/SLES_031.81"
 disc = "disc/Tom and Jerry in House Trap (E) (En,Fr,De,Es,It,Nl,Da).cue"
 load_address = "0x80010000"
@@ -40,8 +41,8 @@ strict = true
 # + libgpu PutDispEnv (main EXE)
 # + libcd CdControl, CdRead, CdReadSync (main EXE): instant loading
 #   (plugins/tomjerry_disc_files.c)
-mod_function_entry_funcs = ["0x80049020", "0x80048A8C", "0x80053354", "0x8006145C", "0x8003F4A0", "0x8005E33C", "0x8005EA20", "0x8003F368", "0x8004883C", "0x80022788", "0x8001A788", "0x8001D41C", "0x8001D51C", "0x80017B1C", "0x8003E7C4",
-                            "0x80042750", "0x800776E0", "0x80077ED8", "0x800785E8", "0x80043634", "0x800142E8", "0x80040254", "0x80040378", "0x80040DC8", "0x8004BCF8", "0x8004C7AC", "0x8004BB14", "0x80062ED4", "0x8005AA38", "0x80045318", "0x80042458", "0x80042984", "0x8005A210", "0x8005D4EC", "0x800589D8", "0x800587DC", "0x80057E84", "0x80057C9C", "0x80055430", "0x8005557C", "0x80058AFC", "0x80058FA0", "0x80055814", "0x80057D74", "0x80042D54", "0x8001FC2C", "0x80045468", "0x80052874", "0x8004C09C", "0x8004F938", "0x8004D0B8", "0x8003D9B4", "0x80050150", "0x80040664", "0x800649C4", "0x80045D24", "0x8004B938", "0x8003EC84", "0x80040A48", "0x800502E4", "0x8003E1C0", "0x8003DB18", "0x80018F2C", "0x8004776C", "0x8004F408", "0x8004F820", "0x800418A0", "0x8004DD30"]  # + ResLoad, GAME.OVL level selector (level texts), FRONTEND.OVL level book (unlock), GAME.OVL model drawer (native renderer), heap init + model name/catalogue lookups (big-memory)
+mod_function_entry_funcs = ["0x8004E71C", "0x80054864", "0x80049020", "0x800606CC", "0x8004D630", "0x80048A8C", "0x80053354", "0x8006145C", "0x8003F4A0", "0x8005E33C", "0x8005EA20", "0x8003F368", "0x8004883C", "0x80022788", "0x8001A788", "0x8001D41C", "0x8001D51C", "0x80017B1C", "0x8003E7C4",
+                            "0x80042750", "0x800776E0", "0x80077ED8", "0x800785E8", "0x80043634", "0x800142E8", "0x80040254", "0x80040378", "0x80040DC8", "0x8004BCF8", "0x8004C7AC", "0x8004BB14", "0x80062ED4", "0x8005AA38", "0x80045318", "0x80042458", "0x80042984", "0x8005A210", "0x8005D4EC", "0x800589D8", "0x800587DC", "0x80057E84", "0x80057C9C", "0x80055430", "0x8005557C", "0x80058AFC", "0x80058FA0", "0x80055814", "0x80057D74", "0x80042D54", "0x8001FC2C", "0x80045468", "0x80052874", "0x8004C09C", "0x8004F938", "0x8004D0B8", "0x8003D9B4", "0x80050150", "0x80040664", "0x800649C4", "0x80045D24", "0x8004B938", "0x8003EC84", "0x80040A48", "0x800502E4", "0x8003E1C0", "0x8003DB18", "0x80018F2C", "0x8004776C", "0x8004F408", "0x8004F820", "0x800418A0", "0x8004DD30", "0x8003FDC4", "0x80042E1C", "0x80042E5C", "0x8004C4F8", "0x8004F4A8", "0x8004FEBC", "0x8004428C", "0x8004DEF0", "0x8004AA18", "0x80041EEC", "0x8003EAB4", "0x8004A358", "0x8004B110", "0x80043380", "0x8004103C", "0x8004883C", "0x80049C38", "0x80049EAC", "0x8004A0DC", "0x8004F2B4", "0x800607DC", "0x80060814", "0x80060300", "0x8005EB78", "0x800224F0", "0x80060350", "0x800432A8"]  # + ResLoad, GAME.OVL level selector (level texts), FRONTEND.OVL level book (unlock), GAME.OVL model drawer (native renderer), heap init + model name/catalogue lookups (big-memory)
 
 [runtime]
 window_title = "TomJerry Recompiled"
@@ -66,6 +67,7 @@ default_mode = "digital"
 # Online mount gate: digests + track count + optional TOC fingerprint
 # (see docs/NETPLAY.md).
 [netplay]
+launcher = false      # no NETPLAY button: the game has online play of its own (main menu)
 require_cue = true
 required_tracks = 2
 # Runtime TOC fingerprint (disc_identity.cpp). The cue's track 2 has a

@@ -11,16 +11,19 @@
  */
 #include "mod_plugins.h"
 
-#define PAD_PLAYERS 2   /* the game's MAX_PLAYERS */
+#define PAD_PLAYERS 4   /* the game's MAX_PLAYERS */
 
-static uint32_t s_mode[PAD_PLAYERS] = {PSX_MOD_CONTROLLER_ANALOG, PSX_MOD_CONTROLLER_ANALOG};
+static uint32_t s_mode[PAD_PLAYERS] = {PSX_MOD_CONTROLLER_ANALOG, PSX_MOD_CONTROLLER_ANALOG, PSX_MOD_CONTROLLER_ANALOG, PSX_MOD_CONTROLLER_ANALOG};
+
+static int off(uint32_t axis) { return axis < 56u || axis > 200u; }
 
 static uint32_t pad_policy(const PSXModControllerInput* in) {
     const uint32_t slot = in->sio_slot < PAD_PLAYERS ? in->sio_slot : 0;
     /* a pad the launcher sets as digital stays digital */
     if (in->configured_mode == PSX_MOD_CONTROLLER_DIGITAL) return PSX_MOD_CONTROLLER_DIGITAL;
     if (in->dpad_active) s_mode[slot] = PSX_MOD_CONTROLLER_DIGITAL;
-    else if (in->stick_active) s_mode[slot] = PSX_MOD_CONTROLLER_ANALOG;
+    /* (the right stick and its click, the emotes, exist on an analog pad only) */
+    else if (in->stick_active || off(in->rx) || off(in->ry) || !(in->buttons & 0x0004u)) s_mode[slot] = PSX_MOD_CONTROLLER_ANALOG;
     return s_mode[slot];
 }
 

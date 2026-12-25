@@ -11,13 +11,14 @@ extern void psx_dispatch_call(struct CPUState* cpu, uint32_t addr, uint32_t retu
 #include "mod_memory.h"
 #include "tj_online.h"
 #include "tomjerry_state.h"
+#include <zlib.h>
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #endif
 
-/* Tom and Jerry in House Trap - two players online (ported from the Toy Story
+/* Tom and Jerry in House Trap - two to four players online (ported from the Toy Story
  * Racer recomp's online play).
  *
  * The game's own two-player mode runs on both PCs, from the same state: when
@@ -36,7 +37,7 @@ extern void psx_dispatch_call(struct CPUState* cpu, uint32_t addr, uint32_t retu
  * for a player announces itself on the local networks (UDP port + 1), so the
  * join window can list it. */
 
-#define STATE_SLOT     11            /* the save state slot used for the start */
+#define STATE_SLOT     12            /* the runtime's own slot past the user's 12 (SAVESTATE_PROTOCOL_SLOT): the start, never theirs */
 #define MIN_DELAY      2
 #define MAX_DELAY      16
 #define RING           64            /* frames of buttons kept */
@@ -46,17 +47,29 @@ extern void psx_dispatch_call(struct CPUState* cpu, uint32_t addr, uint32_t retu
 #define CONNECT_MS     15000         /* join: give up when the host does not answer */
 #define MAGIC          0x4F4A4D54u   /* "TMJO" */
 #define BEACON_MAGIC   0x424A4D54u   /* "TMJB" */
-#define VERSION        1u
+#define VERSION        6u
 
 enum { ROLE_NONE, ROLE_HOST, ROLE_JOIN };
-enum { ST_OFF, ST_WAIT, ST_PING, ST_SAVE, ST_SEND, ST_RELOAD, ST_LOAD, ST_PLAY, ST_DEAD };
+enum { ST_OFF, ST_WAIT, ST_PING, ST_SAVE, ST_SEND, ST_DRAIN, ST_RELOAD, ST_LOAD, ST_PLAY, ST_DEAD };
 enum { MSG_HELLO = 1, MSG_STATE = 2, MSG_PAD = 3, MSG_CHECK = 4,
        MSG_PING = 5, MSG_PONG = 6, MSG_DELAY = 7, MSG_SETTINGS = 8, MSG_MARGIN = 9,
-       MSG_SESSION = 10 };
+       MSG_SESSION = 10, MSG_RESYNC = 11,
+       MSG_NAME = 12, MSG_ROOM = 13, MSG_GONE = 14, MSG_KEEP = 15 };
 
-/* (The session code takes any number of players, the host in the middle: the
- * game has two.) */
-#define MAX_PLAYERS    2
+/* The host is in the middle: the others are connected to it alone. More than two
+ * are tomjerry_four.c's match. */
+#define MAX_PLAYERS    4
+#define NAME_CAP       16
+static char s_names[MAX_PLAYERS][NAME_CAP];   /* by slot; as they came, UTF-8 */
+/* The session's players as the game has them: its first is s_order.slot[0].. The same as
+ * the slots until someone leaves; then the others move up, between two matches. */
+static struct { int32_t n, slot[MAX_PLAYERS]; } s_order;
+static PSXModPad s_extra[2];                  /* the buttons of the game's third and fourth */
+static const char* s_test_name;
+static const char* own_name(void) { return s_test_name ? s_test_name : psx_mod_player_name(); }
+static uint32_t s_gone[MAX_PLAYERS];          /* by slot: the first frame without it + 1; 0: it is here */
+static int s_autostart = 0;                   /* tests: the host starts with this many; 0: START */
+static int s_start_wanted;
 #define MAX_PEERS      (MAX_PLAYERS - 1)
 
 typedef struct {
@@ -79,14 +92,31 @@ static uint32_t s_game;             /* this game's code, to refuse another versi
 static int s_slot;                  /* this PC's player: 0 the host, 1.. in the order they joined */
 static int s_slots = 2;             /* players in the session */
 static int s_join_loading;          /* join: the host's state is loading */
+static uint8_t* s_send_data;        /* host: the state being sent, loaded once it has gone */
+static size_t s_send_size;
+static unsigned long s_send_start;
+/* Each start state begins an epoch, carried with every player's buttons
+ * (slot | epoch << 8): buttons still on the way from before a resync are
+ * dropped, not taken for the new frames. */
+static uint32_t s_epoch;
+#define PAD_TAG(slot) ((uint32_t)(slot) | (s_epoch << 8))
+static int tag_ok(uint32_t tag) { return (tag >> 8) == (s_epoch & 0xFFFFFFu) && (tag & 0xFFu) < MAX_PLAYERS; }
+static int s_state_in;              /* join: a new start state from the host is here */
+static int s_keep;                  /* the games differ: in a match all go on, each with its own (the host's choice) */
+static int s_resync_wanted;         /* host: the games differ, send the state again */
+static unsigned long s_resync_at;
+static int s_rb_refused;              /* a rollback could not be made: waiting for the host's game */
 #if defined(_WIN32)
 typedef struct {                    /* another PC (the host's: those who joined; theirs: the host) */
     SOCKET sock;
     uint32_t ip;                    /* its address (network order) */
     uint8_t* rx;                    /* receive buffer */
     size_t rx_len, rx_cap;
+    uint8_t* tx;                    /* send queue: what the network has not taken yet */
+    size_t tx_len, tx_cap, tx_off;
     int slot;                       /* its player */
     int ready;                      /* hello and settings checked */
+    char name[NAME_CAP];
     struct sockaddr_in udp;         /* where its UDP comes from (host: learned) */
     int udp_ok;
     uint32_t peer_ms, peer_ms_at;   /* its last send time, and when it came */
@@ -95,6 +125,7 @@ typedef struct {                    /* another PC (the host's: those who joined;
     int pongs;
     DWORD rtt_max;
     uint32_t rbc[8], rbc_f[8];      /* rollback: its checksums */
+    int differs;                     /* checks in a row that did not agree */
     uint32_t check, check_frame;    /* lockstep: its checksum */
     int check_ok;
 } Peer;
@@ -123,13 +154,19 @@ static uint32_t s_newest[MAX_PLAYERS];        /* newest frame + 1 stored, per pl
  * last ones known) when they are not; when the real ones arrive and differ,
  * the machine goes back to that frame (psx_modrb) and replays up to now. */
 #define RB_WINDOW      10   /* frames this PC may run past the others' last confirmed buttons */
-#define RB_LOCAL_DELAY 1    /* frames this PC's own buttons are late (so most arrive in time) */
+/* Frames this PC's own buttons are late in rollback play, so most of the
+ * other's arrive in time: a frame replayed costs about 6 ms, and replaying
+ * two or more in one picture's time (16.7 ms) shows as a hitch. From the
+ * host's delay (the same on both PCs): 2 near, up to 4 far. */
+static int s_rb_local = 2, s_ping_delay = MIN_DELAY + 1;
+#define RB_LOCAL_DELAY s_rb_local
 static int s_rb;                       /* rollback play is on */
 static uint32_t s_rb_confirmed;        /* the frames below were played with the real buttons */
 static PSXModPad s_used[MAX_PLAYERS][RING];   /* the buttons each frame was played with */
 static uint32_t s_used_tag[RING];      /* frame + 1 */
 static PSXModPad s_last[MAX_PLAYERS];  /* the newest real buttons known (the guess) */
 static uint32_t s_last_frame[MAX_PLAYERS];
+extern int psx_audio_out_stats(double* fill_ms, double* target_ms, uint64_t* underruns, uint64_t* overflow_drops, double* correction, int* legacy, int* host_rate);
 static uint32_t s_rb_rollbacks, s_rb_deepest, s_rb_stalls, s_rb_guessed, s_rb_slowed;
 static float s_rb_ahead_avg;           /* frames past the confirmed ones, here */
 static uint32_t s_rbc_mine[8], s_rbc_mine_f[8], s_rbc_sent;
@@ -176,11 +213,24 @@ static int s_hide_choice = -1;      /* chosen in the menu; -1: the launcher's op
 static int in_match(void) {
     return psx_mod_read_word(MATCH_CODE_AT) == MATCH_CODE && psx_mod_read_word(MENU_CODE_AT) != MENU_CODE;
 }
-static const uint32_t k_skip[][2] = { {0x8003BD20u, 4u}, {0, 0} };   /* {address, bytes}: the Psy-Q VSync's last line counter (a replay takes other time) */
+/* {address, bytes}: what measures the PC's own time, not the game's -- a
+ * replay or another PC takes other time: the Psy-Q VSync's last line counter
+ * and its own count, and the game's frame timings (what VSync and DrawSync
+ * returned, written at 0x8003D7E8.. and never read) */
+/* ...and libcd's last drive status (the music streams keep the emulated
+ * drive busy for as long as each PC's timing makes it); libgpu's time-out
+ * watch: the deadline (VSync count + 960) and how long it waited */
+static const uint32_t k_skip[][2] = { {0x8003BD20u, 4u}, {0x800332ECu, 4u}, {0x80033308u, 4u}, {0x8006B41Cu, 4u}, {0x8002AB70u, 4u}, {0x80033898u, 8u}, {0x80032820u, 0xA00u}, {0x806F8000u, 0x8000u}, {0x8002B070u, 0xFB0u}, {0, 0} };
+/* the last three: vertices on their way to be drawn, by the native renderer not there; the interrupts' own
+ * stack (up to 0x8002C020, as libetc set it up at 0x8002B044): what past calls left there */
 static int hide_wanted(void);
-float g_tj_cam_xs;                  /* the x scale the camera's limits use, agreed; 0: the display's */
 static void view_session(int on);
 static int in_match(void);
+/* this PC's player in the game's order */
+static int me(void) {
+    for (int i = 0; i < s_order.n; ++i) if (s_order.slot[i] == s_slot) return i;
+    return s_slot;
+}
 static int s_view_left;      /* the session ended in a match: the view stays as it was until that closes */
 
 static int env_on(const char* name) {   /* set and not empty */
@@ -221,7 +271,7 @@ static void say(const char* fmt, ...) {
 int tj_online_status(void) {
     switch (s_state) {
     case ST_WAIT: return s_role == ROLE_HOST ? TJ_ONLINE_WAITING : TJ_ONLINE_CONNECTING;
-    case ST_PING: case ST_SAVE: case ST_SEND: case ST_RELOAD: case ST_LOAD: return TJ_ONLINE_STARTING;
+    case ST_PING: case ST_SAVE: case ST_SEND: case ST_DRAIN: case ST_RELOAD: case ST_LOAD: return TJ_ONLINE_STARTING;
     case ST_PLAY: return TJ_ONLINE_PLAYING;
     case ST_DEAD: return s_failed ? TJ_ONLINE_FAILED : TJ_ONLINE_OFF;
     default: return TJ_ONLINE_OFF;
@@ -278,7 +328,7 @@ static uint32_t game_code_hash(void) {
     const char* disc = "SLES-03181";
     uint32_t h = 2166136261u;
     for (const char* c = disc; *c; c++) { h ^= (uint8_t)*c; h *= 16777619u; }
-    return h;
+    return h ^ (uint32_t)!tj_big_memory();              /* (another heap: the two games could not be in step) */
 }
 
 #if defined(_WIN32)
@@ -290,8 +340,10 @@ static void close_sock(SOCKET* s) {
 static void peer_close(Peer* p) {
     close_sock(&p->sock);
     p->rx_len = 0;
+    p->tx_len = p->tx_off = 0;
     p->udp_ok = 0;
     p->ready = 0;
+    p->name[0] = 0;
 }
 
 /* end the session; failed: tell the menu something went wrong */
@@ -304,7 +356,6 @@ static void close_all(int failed, const char* why) {
     close_sock(&s_beacon);
     close_sock(&s_udp);
     psx_modrb_disable();
-    psx_mod_set_widescreen_x_margin(-1);   /* this PC's own again */
     s_failed = failed;
     s_state = ST_DEAD;
     s_view_left = s_view >= 0 && in_match();
@@ -312,7 +363,6 @@ static void close_all(int failed, const char* why) {
     s_join_loading = 0;
     s_slot = 0;
     s_slots = 2;
-    g_tj_cam_xs = 0.0f;
     if (!s_view_left) view_session(0);
     {   /* this PC alone again */
         extern int g_psx_mod_lockstep, g_cdrom_savestate_boost_off;
@@ -322,17 +372,46 @@ static void close_all(int failed, const char* why) {
     if (was_on || failed) say("%s (frame %u)", why, s_frame);
 }
 
-static int send_all(Peer* p, const void* data, size_t len) {
-    const char* c = (const char*)data;
-    while (len) {
-        int n = send(p->sock, c, (int)(len > 65536 ? 65536 : len), 0);
-        if (n == SOCKET_ERROR) {
-            if (WSAGetLastError() == WSAEWOULDBLOCK) { Sleep(0); continue; }
-            return 0;
-        }
-        c += n; len -= (size_t)n;
+/* Send what the network takes now, never waiting: a wait here stopped the
+ * game (the start state over a slow upload took seconds, and two PCs both
+ * waiting on full buffers never woke). 0 when the connection broke. */
+static int flush(Peer* p) {
+    while (p->tx_off < p->tx_len) {
+        const size_t left = p->tx_len - p->tx_off;
+        int n = send(p->sock, (const char*)p->tx + p->tx_off, (int)(left > 65536 ? 65536 : left), 0);
+        if (n == SOCKET_ERROR) return WSAGetLastError() == WSAEWOULDBLOCK;
+        p->tx_off += (size_t)n;
     }
+    p->tx_off = p->tx_len = 0;
     return 1;
+}
+
+static int tx_pending(void) {
+    for (int i = 0; i < s_npeers; ++i) if (s_peer[i].tx_len > s_peer[i].tx_off) return 1;
+    return 0;
+}
+
+#define TX_MAX (64u << 20)   /* a PC that takes nothing for this long is gone */
+static int send_all(Peer* p, const void* data, size_t len) {
+    if (p->sock == INVALID_SOCKET) return 0;
+    if (p->tx_off && p->tx_off == p->tx_len) p->tx_off = p->tx_len = 0;
+    if (p->tx_len + len > p->tx_cap) {
+        if (p->tx_off) {   /* drop what was sent */
+            memmove(p->tx, p->tx + p->tx_off, p->tx_len - p->tx_off);
+            p->tx_len -= p->tx_off; p->tx_off = 0;
+        }
+        if (p->tx_len + len > TX_MAX) return 0;
+        if (p->tx_len + len > p->tx_cap) {
+            size_t cap = p->tx_cap ? p->tx_cap : 65536;
+            while (cap < p->tx_len + len) cap *= 2;
+            uint8_t* n = (uint8_t*)realloc(p->tx, cap);
+            if (!n) return 0;
+            p->tx = n; p->tx_cap = cap;
+        }
+    }
+    memcpy(p->tx + p->tx_len, data, len);
+    p->tx_len += len;
+    return flush(p);
 }
 
 static int send_msg(Peer* p, uint32_t type, const void* body, uint32_t len) {
@@ -475,6 +554,9 @@ static void start_host(int port) {
     }
     s_next_beacon = GetTickCount();
     s_state = ST_WAIT;
+    s_start_wanted = 0;
+    memset(s_names, 0, sizeof s_names);
+    snprintf(s_names[0], NAME_CAP, "%s", own_name());
     say("waiting for players on port %d", s_port);
 }
 
@@ -487,6 +569,7 @@ static void start_join(const char* addr, int port) {
     if (!net_ready()) { close_all(1, "the network is not available"); return; }
     s_connect_start = s_next_try = GetTickCount();
     s_state = ST_WAIT;
+    memset(s_names, 0, sizeof s_names);
     say("looking for the host at %s:%d", s_peer_addr, s_port);
 }
 
@@ -521,7 +604,9 @@ static uint32_t files_hash(const char* dir, const char* rel, uint32_t sum) {
         snprintf(sub, sizeof sub, "%s%s%s", rel, d.cFileName, d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? "/" : "");
         if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { sum = files_hash(dir, sub, sum); continue; }
         const char* dot = strrchr(d.cFileName, '.');
-        if (dot && (!_stricmp(dot, ".png") || !_stricmp(dot, ".bak") || !_stricmp(dot, ".obj") || !_stricmp(dot, ".mtl"))) continue;
+        /* only what the game reads in play: the texts and the models (the book's
+         * picture, editor leftovers and backups may differ) */
+        if (!dot || (_stricmp(dot, ".txt") && _stricmp(dot, ".s3d"))) continue;
         uint32_t c = 2166136261u;
         for (const char* k = sub; *k; ++k) c = (c ^ (uint8_t)(*k >= 'A' && *k <= 'Z' ? *k + 32 : *k)) * 16777619u;
         snprintf(path, sizeof path, "%s/%s", dir, sub);
@@ -537,14 +622,18 @@ static uint32_t files_hash(const char* dir, const char* rel, uint32_t sum) {
     return sum;
 }
 
-#define SETTINGS_CAP 640
+void tj_settings_pad(PSXModPad* mine);   /* tomjerry_settings.c: a page open on this PC takes the buttons */
+int tj_cast_swapped(void);   /* tomjerry_cast.c: the first pad moves Tom */
+#define SETTINGS_CAP 720
 static void game_settings(char* out, size_t cap) {
     static const struct { const char* label; const char* id; } feats[] = {
         { "WIDESCREEN", "widescreen" }, { "60 FPS", "sixty-fps" }, { "NATIVE RENDERER", "native-renderer" },
         { "INSTANT LOADING", "instant-loading" }, { "LEVEL TEXTS", "level-text" }, { "ALLROOMS", "allrooms" },
         { "OPEN HOUSE", "open-house" }, { "RANDOM ITEMS", "random-items" }, { "UNLOCK LEVELS", "unlock-levels" },
-        { "PAUSE MENU", "pause-menu" }, { "BIG MEMORY", "big-memory" }, { "ITALIAN TEXT", "italian-text-fix" },
-        { "NO CREDITS", "skip-credits" },
+        { "PAUSE MENU", "pause-menu" }, { "BIG MEMORY", "big-memory" }, { "CHARACTERS", "characters" },
+        /* not compared: what only changes the picture, the words or what one
+         * PC shows alone (credits, Italian text, Vulkan or OpenGL), and the
+         * netcode -- the host's is used by all */
     };
     size_t n = 0;
     for (size_t i = 0; i < sizeof feats / sizeof *feats && n < cap; ++i)
@@ -555,23 +644,7 @@ static void game_settings(char* out, size_t cap) {
     char dir[1100];
     snprintf(dir, sizeof dir, "%s/RESOURCE/LEVELS", tj_data_folder());
     const uint32_t files = psx_mod_feature_active(PACKAGE, "level-text") && tj_data_folder()[0] ? files_hash(dir, "", 1u) : 0u;
-    if (n < cap) snprintf(out + n, cap - n, "FRAME RATE=%s;ROLLBACK=%d;RENDERER=%d;LEVEL FILES=%08X;", v, rb_wanted(), psx_mod_native_supported(), files);
-}
-
-/* this display's shape: what the game's on-screen tests and the camera's
- * limits (tomjerry_native.c) depend on */
-static int32_t s_shape[2];
-static void own_shape(int32_t m[2]) {
-    m[0] = psx_mod_widescreen_own_x_margin();
-    m[1] = (int32_t)(psx_mod_gte_x_ratio() * 65536.0f);
-    memcpy(s_shape, m, sizeof s_shape);
-}
-/* all use the widest one's */
-static void use_shape(int32_t margin, int32_t ratio) {
-    if (margin > s_shape[0] && margin <= 4096) s_shape[0] = margin;
-    if (ratio > 6553 && ratio < s_shape[1]) s_shape[1] = ratio;
-    psx_mod_set_widescreen_x_margin(s_shape[0]);
-    g_tj_cam_xs = (float)s_shape[1] / 65536.0f;
+    if (n < cap) snprintf(out + n, cap - n, "FRAME RATE=%s;LEVEL FILES=%08X;", v, files);
 }
 
 /* a connection is up: say hello, with this PC's settings */
@@ -580,6 +653,7 @@ static void peer_open(Peer* p, SOCKET sock) {
     p->sock = sock;
     nonblocking(sock);
     p->rx_len = 0;
+    p->tx_len = p->tx_off = 0;
     p->ready = 0;
     p->udp_ok = 0;
     p->ip = 0;
@@ -591,18 +665,17 @@ static void peer_open(Peer* p, SOCKET sock) {
     s_game = game_code_hash();
     uint32_t hello[3] = { MAGIC, VERSION, s_game };
     send_msg(p, MSG_HELLO, hello, sizeof hello);
+    char name[NAME_CAP] = {0};
+    snprintf(name, 13, "%s", own_name());
+    send_msg(p, MSG_NAME, name, sizeof name);
     char settings[SETTINGS_CAP];
     game_settings(settings, sizeof settings);
     send_msg(p, MSG_SETTINGS, settings, (uint32_t)strlen(settings) + 1u);
-    {   /* this PC's widescreen margin: all use the largest (see MSG_MARGIN) */
-        int32_t m[2];
-        own_shape(m);
-        send_msg(p, MSG_MARGIN, m, sizeof m);
-    }
 }
 
 /* the session's per-game values, before the first frame */
 static void session_reset(void) {
+    s_rb_refused = 0;
     {   /* The same timing on every PC: the runtime's host enhancements that
          * make PCs part are off, as under the framework's own netplay (idle
          * skip, the sound's catch-up drop, turbo loads, FMV skip -- with idle
@@ -615,6 +688,10 @@ static void session_reset(void) {
         g_cdrom_savestate_boost_off = !env_on("TJ_ONLINE_CDBOOST");
     }
     s_mismatch[0] = 0;
+    s_epoch = 0;
+    s_state_in = 0;
+    s_resync_wanted = 0;
+    s_resync_at = 0;
     s_pings_sent = 0;
     s_crc_next = 0;   /* no check left over from an earlier session */
     s_rb = rb_wanted();
@@ -634,7 +711,7 @@ static void session_reset(void) {
         p->bonus = 0; p->ahead = 0.0f;
         p->pongs = 0; p->rtt_max = 0;
         p->check_ok = 0;
-        memset(p->rbc_f, 0, sizeof p->rbc_f);
+        memset(p->rbc_f, 0, sizeof p->rbc_f); p->differs = 0;
     }
 }
 
@@ -642,6 +719,10 @@ static void session_reset(void) {
 static void session_players(int slots, int slot) {
     s_slots = slots;
     s_slot = slot;
+    memset(s_gone, 0, sizeof s_gone);
+    s_order.n = slots;                       /* (the state the host sends says the same) */
+    for (int i = 0; i < MAX_PLAYERS; ++i) s_order.slot[i] = i;
+    g_tj_four.n = slots;
     s_view = s_hide ? slot : -1;
     view_session(s_hide);
 }
@@ -653,39 +734,96 @@ static int hide_wanted(void) {
     return psx_mod_option_value(PACKAGE, "online", "opponent_view", v, sizeof v) && strcmp(v, "hidden") == 0;
 }
 
+static int keep_wanted(void) {
+    char v[16];
+    return psx_mod_option_value(PACKAGE, "online", "resync", v, sizeof v) && !strcmp(v, "after");
+}
+/* host: the option can change in a match too: everybody hears it. The others do not see it */
+static void keep_tick(void) {
+    psx_mod_option_hide(PACKAGE, "online", "resync", s_role == ROLE_JOIN && s_state != ST_OFF && s_state != ST_DEAD);
+    if (s_role != ROLE_HOST || s_state != ST_PLAY || s_keep == keep_wanted()) return;
+    const uint32_t k = (uint32_t)(s_keep = keep_wanted());
+    send_msg_all(MSG_KEEP, &k, 4);
+    say("if the games differ: %s", k ? "each goes on with its own" : "at once from the host's");
+}
+
 /* host: the players here are the session's; tell each its player */
 static void session_begin(void) {
     close_sock(&s_listen);
     close_sock(&s_beacon);
     session_reset();
     s_hide = hide_wanted();
+    s_keep = keep_wanted();
     for (int i = 0; i < s_npeers; ++i) {
-        uint32_t body[3] = { (uint32_t)(i + 1), (uint32_t)(s_npeers + 1), (uint32_t)s_hide };
+        uint32_t body[4] = { (uint32_t)(i + 1), (uint32_t)(s_npeers + 1), (uint32_t)s_hide | (uint32_t)s_keep << 1, (uint32_t)s_rb };
         s_peer[i].slot = i + 1;
         send_msg(&s_peer[i], MSG_SESSION, body, sizeof body);
-        send_msg(&s_peer[i], MSG_MARGIN, s_shape, sizeof s_shape);
     }
     session_players(s_npeers + 1, 0);
     s_state = ST_PING;
     say("%d players: starting", s_slots);
 }
 
-static void peer_drop(int i, const char* why) {
-    say("a player was not let in: %s", why);
+/* how many can play together: more than two need the 8 MB and the characters' files */
+static int room_for(void) {
+    const char* tj_data_folder(void);
+    return tj_big_memory() && tj_data_folder()[0] && psx_mod_feature_active(PACKAGE, "characters") ? MAX_PLAYERS : 2;
+}
+/* host: who is here, to all */
+static void room_send(void) {
+    uint8_t b[4 + sizeof s_names];
+    const uint32_t n = (uint32_t)s_npeers + 1u;
+    memset(s_names, 0, sizeof s_names);
+    snprintf(s_names[0], NAME_CAP, "%s", own_name());
+    for (int i = 0; i < s_npeers; ++i) snprintf(s_names[i + 1], NAME_CAP, "%s", s_peer[i].name);
+    for (int i = 1; i < (int)n; ++i)          /* two of the same name: numbered */
+        for (int k = 0, c = 2; k < i; ++k) if (!strcmp(s_names[i], s_names[k])) {
+            char t[NAME_CAP];
+            snprintf(t, sizeof t, "%.*s %d", NAME_CAP - 3, i <= s_npeers ? s_peer[i - 1].name : "", c++);
+            memcpy(s_names[i], t, sizeof t);
+            k = -1;
+        }
+    memcpy(b, &n, 4);
+    memcpy(b + 4, s_names, sizeof s_names);
+    send_msg_all(MSG_ROOM, b, sizeof b);
+}
+static void peer_remove(int i) {
     peer_close(&s_peer[i]);
     Peer t = s_peer[i];   /* keeps its buffer */
     for (int k = i; k + 1 < s_npeers; ++k) s_peer[k] = s_peer[k + 1];
     s_peer[s_npeers - 1] = t;
     s_npeers--;
 }
+/* host, three or more: one is gone, the others play on. Every PC takes its buttons as
+ * let go from the same frame, the first the host has none for */
+static void peer_gone(int i) {
+    const int slot = s_peer[i].slot;
+    uint32_t f = s_state == ST_PLAY ? (s_rb ? s_rb_confirmed : s_frame) : 0u;
+    if (s_state == ST_PLAY) while (s_have[slot][f % RING] == f + 1u) ++f;
+    peer_remove(i);
+    s_gone[slot] = f + 1u;
+    PadMsg m = { f, PAD_TAG(slot), {0} };
+    send_msg_all(MSG_GONE, &m, sizeof m);
+    say("player %d left (from frame %u), %d play on", slot + 1, f, s_npeers + 1);
+}
+static int can_go_on(void) {
+    return s_role == ROLE_HOST && s_npeers > 1 && (s_state == ST_PLAY || s_state == ST_SAVE || s_state == ST_SEND || s_state == ST_DRAIN || s_state == ST_RELOAD);
+}
 
+static void peer_drop(int i, const char* why) {
+    say("a player was not let in: %s", why);
+    peer_remove(i);
+    room_send();
+}
+
+static int s_room_new;
 static const char* handle_message(Peer* p, uint32_t type, const uint8_t* body, uint32_t len);
 static int main_menu_shown(void);
 
 /* host: take the players who come, until the start */
 static void host_wait(void) {
     beacon_tick();
-    if (s_npeers < MAX_PEERS) {
+    if (s_npeers < room_for() - 1) {
         SOCKET c = accept(s_listen, NULL, NULL);
         if (c != INVALID_SOCKET) {
             peer_open(&s_peer[s_npeers], c);
@@ -698,7 +836,7 @@ static void host_wait(void) {
     }
     for (int i = 0; i < s_npeers; ++i) {
         Peer* p = &s_peer[i];
-        const int alive = pump(p);
+        const int alive = flush(p) && pump(p);
         const char* bad = NULL;
         uint32_t type, len;
         uint8_t* body;
@@ -708,14 +846,13 @@ static void host_wait(void) {
         }
         if (bad || !alive) { peer_drop(i, bad ? bad : "left"); --i; continue; }
     }
+    if (s_room_new) { s_room_new = 0; room_send(); }
     int ready = 0;
     for (int i = 0; i < s_npeers; ++i) ready += s_peer[i].ready;
     if (!s_npeers || ready != s_npeers) return;
     /* only from the main menu: both go on from there */
     if (!main_menu_shown()) return;
-    if (s_npeers + 1 >= MAX_PLAYERS) {
-        session_begin();
-    }
+    if (s_start_wanted || (s_autostart && s_npeers + 1 >= s_autostart)) session_begin();
 }
 
 /* join: connect to the host (never blocking the game: the host may be far
@@ -779,16 +916,55 @@ uint32_t tj_ram_end(void);   /* tomjerry_memory.c: above 2 MB with big-memory, w
 /* The checksum is spread over CHECK_PARTS frames (no hitch on the frame of
  * the check): each PC adds the same part on the same lockstep frame. */
 #define CHECK_PARTS 16u
-static struct { uint32_t lo, hi; } s_skip[40];
+#define GLYPHS        0x80051CBCu   /* letters drawn this frame (300 at most) */
+static struct { uint32_t lo, hi; } s_skip[96];
 static int s_nskip;
 static void skip(uint32_t lo, uint32_t n) {
-    if (lo >= 0x80010000u && lo < 0x80800000u && n && s_nskip < 40) { s_skip[s_nskip].lo = lo & ~3u; s_skip[s_nskip++].hi = lo + n; }
+    if (lo >= 0x80010000u && lo < 0x80800000u && n && s_nskip < (int)(sizeof s_skip / sizeof s_skip[0])) { s_skip[s_nskip].lo = lo & ~3u; s_skip[s_nskip++].hi = lo + n; }
 }
-/* test: Tom loses at this frame, on both PCs alike */
+/* test: Tom loses at this frame, on both PCs alike; with more players all but the
+ * first, one every 300 frames */
 static void test_ko(void) {
     static int at = -1;
     if (at < 0) { const char* v = getenv("TJ_ONLINE_KO"); at = v ? atoi(v) : 0; }
     if (at > 0 && s_frame == (uint32_t)at && in_match()) psx_mod_write_half(0x8006CE50u + 684u, 0);
+    for (int i = 2; at > 0 && i < tj_players(); ++i) if (s_frame == (uint32_t)at + 300u * (uint32_t)(i - 1) && in_match()) psx_mod_write_half(tj_actor(i) + 684u, 0);
+}
+/* test: from this frame, every 300, all stand side by side with brooms in their pockets, on every PC alike */
+static void test_arm(void) {
+    static int at = -1;
+    if (at < 0) { const char* v = getenv("TJ_ONLINE_ARM"); at = v ? atoi(v) : 0; }
+    if (at <= 0 || s_frame < (uint32_t)at || (s_frame - (uint32_t)at) % 300u || !in_match()) return;
+    for (int i = 0; i < tj_players(); ++i) {
+        const uint32_t a = tj_actor(i);
+        for (uint32_t k = 0; k < 3u; ++k) { psx_mod_write_half(a + 374u + 2u * k, 9); psx_mod_write_byte(a + 380u + k, 30); }
+        psx_mod_write_word(a, (uint32_t)(uint16_t)(45 + 110 * i));
+        psx_mod_write_half(a + 4u, psx_mod_read_half(tj_actor(0) + 4u));
+        psx_mod_write_half(a + 684u, 900);
+    }
+}
+
+/* test: this PC alone changes Tom's health at this frame (the games part;
+ * the check must see it and the host send its game again) */
+static void test_split(void) {
+    static int at = -1;
+    if (at < 0) { const char* v = getenv("TJ_ONLINE_SPLIT"); at = v ? atoi(v) : 0; }
+    if (at > 0 && s_frame == (uint32_t)at && in_match() && !psx_modrb_resimulating()) {
+        psx_mod_write_half(0x8006CE50u + 684u, 3);
+        at = 0;
+    }
+}
+
+/* test: a power-up's message all the time, on every PC alike */
+static void test_say(void) {
+    static int every = -1;
+    static const char k_say[] = "SPEED UP Now in KITCHEN";
+    if (every < 0) { const char* v = getenv("TJ_ONLINE_SAY"); every = v ? atoi(v) : 0; }
+    if (every <= 0 || s_frame % (uint32_t)every || !in_match() || psx_mod_read_word(0x8006B104u) < 60u) return;
+    for (uint32_t i = 0; i < sizeof k_say; ++i) psx_mod_write_byte(0x80075FB0u + i, (uint8_t)k_say[i]);
+    psx_mod_write_word(0x8006A928u, 512u);
+    psx_mod_write_word(0x8006A92Cu, 0u);
+    psx_mod_write_word(0x8006A930u, 1u);
 }
 
 static void skip_list(void) {
@@ -796,16 +972,42 @@ static void skip_list(void) {
     skip(0x801FE000u, 0x2000u);                      /* the stack: what past calls left there */
     for (uint32_t i = 0; k_skip[i][0]; ++i) skip(k_skip[i][0], k_skip[i][1]);
     skip(0x8006E3A8u, 0x12F8u);                      /* the closing circle's packets: each on its own view */
+    for (int i = 0; i < 32; ++i) {                   /* pictures of the screen: each PC draws its own */
+        uint32_t address, bytes;
+        if (psx_mod_gpu_readback_range(i, &address, &bytes)) skip(address | 0x80000000u, bytes);
+    }
     if (in_match()) {
-        skip(0x8006B670u, 0x18Cu);                   /* the tables: heads, cursors */
-        for (uint32_t i = 0; i < 2; ++i) skip(psx_mod_read_word(0x8006B2C0u + 4u * i), tj_packet_bytes((int)i));
+        skip(0x8006B670u, 0x198u);                   /* the tables: heads, cursors; the views' drawing
+                                                        environments (the widescreen plugin adds black rows
+                                                        to them, not at 4:3) */
+        /* the packet buffers (the game keeps 24-bit addresses) and their
+         * cursor: what is drawn, and the HUD icons the widescreen plugin adds
+         * there, depend on each PC's view */
+        for (uint32_t i = 0; i < 2; ++i) skip(psx_mod_read_word(0x8006B2C0u + 4u * i) | 0x80000000u, tj_packet_bytes((int)i));
+        skip(0x8006B808u, 4u);
+        skip(0x80075FA0u, 16u);                      /* the flash over a view: a packet that always stays there, tied
+                                                        to the list each PC draws, long after the flash */
+        skip(0x8006A6B0u, 4u);                       /* how many lines the picture before the end of a round took:
+                                                        a time, kept and never read */
+        skip(0x8006B2C8u, 0x158u);                   /* the camera the drawing works with, set anew for every
+                                                        view: this screen's limits (tomjerry_native.c) */
         for (uint32_t t = 0; t < 6; ++t)
             for (uint32_t k = 0; k < 4; ++k)
-                skip(psx_mod_read_word(0x8006B670u + 24u * t + 4u * k), 4u * psx_mod_read_half(0x8006B684u + 24u * t));
+                skip(psx_mod_read_word(0x8006B670u + 24u * t + 4u * k) | 0x80000000u, 4u * psx_mod_read_half(0x8006B684u + 24u * t));
         skip(0x8006C8F0u + 292u, 4u);                /* the goal icons' size: the HUD option's */
         skip(0x8006C7C0u + 292u, 4u);
         skip(0x8006CA28u + 420u, 96u);
         skip(0x8006CE50u + 420u, 96u);
+        skip(0x8006CA28u + 308u, 4u);                /* where a head is on the screen: drawing only */
+        skip(0x8006CE50u + 308u, 4u);
+        /* the hand as the other view saw it last (+592 + 32 * view): through how many doorways
+         * a character is seen depends on this screen's width. The game reads the own view's only. */
+        for (int i = 0; i < tj_players(); ++i) skip(tj_actor(i) + 592u + 32u * (uint32_t)((psx_mod_read_byte(tj_actor(i) + 693u) ^ 1u) & 1u), 32u);
+    } else {
+        skip(0x800641E8u, 4u);                       /* the same of the menu's pictures */
+        skip(0x80068260u, 0x960u);                   /* the menu's drawing lists, its letters (2 x 300 x 52 bytes) and */
+        skip(0x80068DE8u, 2u * 15600u);              /* their count, made anew for every picture: a line that names a */
+        skip(GLYPHS, 4u);                            /* button says L1, LB or L as this PC's pad has it */
     }
 }
 /* the end of the skipped range a is in, or 0 */
@@ -813,6 +1015,10 @@ static uint32_t skipped(uint32_t a) {
     for (int i = 0; i < s_nskip; ++i) if (a >= s_skip[i].lo && a < s_skip[i].hi) return (s_skip[i].hi + 3u) & ~3u;
     return 0;
 }
+
+/* the third's and fourth's own memory (tomjerry_four.c), above what is compared piece
+ * by piece: their structs without the packets of their health bars, cameras, pads, places */
+static const uint32_t k_more[][2] = { {0x806F2100u, 0x806F2100u + 308u}, {0x806F2100u + 312u, 0x806F2100u + 400u}, {0x806F2100u + 520u, 0x806F2528u + 308u}, {0x806F2528u + 312u, 0x806F2528u + 400u}, {0x806F2528u + 520u, 0x806F2B40u}, {0, 0} };
 
 static void ram_checksum_part(void) {
     static uint32_t table[256];
@@ -826,12 +1032,25 @@ static void ram_checksum_part(void) {
     const uint32_t end = s_crc_next + part < CHECK_END ? s_crc_next + part : CHECK_END;
     uint32_t crc = s_crc;
     skip_list();
+    if (env_on("TJ_ONLINE_CHK")) {   /* test: what is left out, and the sum so far */
+        fprintf(stdout, "CHK p%d f%u at %08X sum %08X:", s_slot + 1, s_crc_frame, s_crc_next, s_crc);
+        for (int i = 0; i < s_nskip; ++i) fprintf(stdout, " %X-%X", s_skip[i].lo, s_skip[i].hi);
+        fprintf(stdout, "\n");
+    }
     for (uint32_t a = s_crc_next; a < end; a += 4) {
         const uint32_t to = skipped(a);
         if (to) { a = to - 4u; continue; }
         uint32_t w = psx_mod_read_word(a);
         for (int k = 0; k < 4; k++) crc = table[(crc ^ (w >> (8 * k))) & 0xFFu] ^ (crc >> 8);
     }
+    if (end == CHECK_END && tj_players() > 2)
+        for (int i = 0; k_more[i][0]; ++i)
+            for (uint32_t a = k_more[i][0]; a < k_more[i][1]; a += 4) {
+                const uint32_t to = skipped(a);
+                if (to) { a = to - 4u; continue; }
+                const uint32_t w = psx_mod_read_word(a);
+                for (int k = 0; k < 4; k++) crc = table[(crc ^ (w >> (8 * k))) & 0xFFu] ^ (crc >> 8);
+            }
     s_crc = crc;
     s_crc_next = end < CHECK_END ? end : 0u;
 }
@@ -862,7 +1081,15 @@ static void local_store(uint32_t frame, const PSXModPad* pad) {
     if (frame + 1 > s_newest[s_slot]) s_newest[s_slot] = frame + 1;
 }
 
+static void neutral(PSXModPad* p);
 static int slot_ready(int slot, uint32_t frame) {
+    if (s_gone[slot] && frame + 1u >= s_gone[slot] && s_have[slot][frame % RING] != frame + 1u) {
+        neutral(&s_pad[slot][frame % RING]);
+        s_pad[slot][frame % RING].connected = 0;         /* told from one who presses nothing */
+        s_have[slot][frame % RING] = frame + 1u;
+        s_at[slot][frame % RING] = GetTickCount();
+        if (frame + 1u > s_newest[slot]) s_newest[slot] = frame + 1u;
+    }
     return s_have[slot][frame % RING] == frame + 1 &&
            (slot == s_slot || (int32_t)(GetTickCount() - s_at[slot][frame % RING]) >= 0);
 }
@@ -875,7 +1102,7 @@ static int remote_ready(uint32_t frame) {
 }
 
 /* The checked memory of the last two checks, kept so that a mismatch can be
- * written out (online_desync_<role>_<frame>.bin, once a session) and the two
+ * written out (online_desync_<role>_<frame>.bin, eight in a session) and the two
  * PCs' files compared: by the time the other PC's checksum arrives the game
  * has moved on. */
 #define RB_KEEP_WORDS ((CHECK_TOP - 0x80010000u) / 4u)
@@ -889,16 +1116,19 @@ static void rb_check_compare(Peer* p, uint32_t frame) {
     if (s_rbc_mine[i] != p->rbc[i]) {
         fprintf(stdout, "TOMJERRY ONLINE: DESYNC with player %d at frame %u (mine %08X, theirs %08X)\n", p->slot + 1, frame, s_rbc_mine[i], p->rbc[i]);
         fflush(stdout);
+        /* one alone may be a moment: while a level loads, a copy may be a byte further than another */
+        if (++p->differs >= 2) s_resync_wanted = s_role == ROLE_HOST;
         const uint32_t k = (frame / CHECK_EVERY) & 1u;
-        if (!s_rb_dumped && s_rb_keep[k] && s_rb_keep_f[k] == frame) {
+        if (s_rb_dumped < 8 && s_rb_keep[k] && s_rb_keep_f[k] == frame) {
             char path[96];
             snprintf(path, sizeof path, "online_desync_p%d_%u.bin", s_slot + 1, frame);
             FILE* df = fopen(path, "wb");
-            if (df) { fwrite(s_rb_keep[k], 4, RB_KEEP_WORDS, df); fclose(df); s_rb_dumped = 1; }
+            if (df) { fwrite(s_rb_keep[k], 4, RB_KEEP_WORDS, df); fclose(df); ++s_rb_dumped; }
             say("the games differ at frame %u: memory written to %s", frame, path);
         }
-    } else if ((frame / CHECK_EVERY) % 10 == 0) {
-        say("frame %u in step with player %d", frame, p->slot + 1);
+    } else {
+        p->differs = 0;
+        if ((frame / CHECK_EVERY) % 10 == 0) say("frame %u in step with player %d", frame, p->slot + 1);
     }
     p->rbc_f[i] = 0;
 }
@@ -906,10 +1136,11 @@ static void rb_check_compare(Peer* p, uint32_t frame) {
 static void check_compare(Peer* p) {
     if (!s_check_mine_ok || !p->check_ok || p->check_frame != s_check_frame) return;
     p->check_ok = 0;
-    if (s_check_mine == p->check) return;
+    if (s_check_mine == p->check) { p->differs = 0; return; }
     fprintf(stdout, "TOMJERRY ONLINE: DESYNC with player %d at frame %u (mine %08X, theirs %08X)\n",
             p->slot + 1, s_check_frame, s_check_mine, p->check);
     fflush(stdout);
+    if (++p->differs >= 2) s_resync_wanted = s_role == ROLE_HOST;
 }
 
 /* one arrived message other than the state; NULL, or why the other PC
@@ -918,6 +1149,8 @@ static const char* handle_message(Peer* p, uint32_t type, const uint8_t* body, u
     if (type == MSG_PAD && len == sizeof(PadMsg)) {
         PadMsg m;
         memcpy(&m, body, sizeof m);
+        if (!tag_ok(m.slot)) return NULL;   /* from before the last start state */
+        m.slot &= 0xFFu;
         if (m.frame >= (s_rb ? s_rb_confirmed : s_frame) && m.frame < s_frame + RING - RB_WINDOW - 2 && !env_on("TJ_ONLINE_NOTCPPADS") &&
             (s_role == ROLE_JOIN || (int)m.slot == p->slot))   /* the host takes each player's from that player */
             remote_store((int)m.slot, m.frame, &m.pad);
@@ -936,7 +1169,10 @@ static const char* handle_message(Peer* p, uint32_t type, const uint8_t* body, u
         uint32_t h[3];
         memcpy(h, body, sizeof h);
         if (h[0] != MAGIC || h[1] != VERSION) return "the other player has a different version of the mod";
-        if (h[2] != s_game) return "the other player has another version of the game (all need the same disc)";
+        if (h[2] != s_game) return "the other player has another version of the game (all need the same disc and the same 8 MB memory option)";
+    } else if (type == MSG_RESYNC && len == 4 && s_role == ROLE_HOST) {
+        s_resync_wanted = 1;                          /* a player could not go back: the host's game again */
+        s_resync_at = GetTickCount() - 4000u;
     } else if (type == MSG_SETTINGS && len > 0 && len < SETTINGS_CAP) {
         char mine[SETTINGS_CAP], theirs[SETTINGS_CAP];
         game_settings(mine, sizeof mine);
@@ -960,24 +1196,31 @@ static const char* handle_message(Peer* p, uint32_t type, const uint8_t* body, u
             return "the PCs have different mod options (they must match to play together)";
         }
         p->ready = 1;
-    } else if (type == MSG_MARGIN && len == 8) {
-        /* The widescreen margin widens the game's own on-screen tests (which
-         * objects it moves, animates or marks visible): all the PCs must use
-         * the same one, whatever their screens' shapes. The largest: the
-         * widest screen still sees everything; the narrower ones draw a
-         * little past their sides. The host keeps the largest of all and
-         * sends it again at the start. */
-        int32_t theirs[2];
-        memcpy(theirs, body, 8);
-        use_shape(theirs[0], theirs[1]);
-        say("display: margin %d, scale %.3f used (theirs %d, %.3f)", (int)s_shape[0], g_tj_cam_xs, (int)theirs[0], theirs[1] / 65536.0f);
-    } else if (type == MSG_SESSION && len == 12 && s_role == ROLE_JOIN) {
-        uint32_t b[3];
+    } else if (type == MSG_NAME && len == NAME_CAP) {
+        memcpy(p->name, body, NAME_CAP);
+        p->name[NAME_CAP - 1] = 0;
+        s_room_new = s_role == ROLE_HOST;
+    } else if (type == MSG_ROOM && len == 4u + sizeof s_names && s_role == ROLE_JOIN) {
+        memcpy(s_names, body + 4, sizeof s_names);
+        for (int i = 0; i < MAX_PLAYERS; ++i) s_names[i][NAME_CAP - 1] = 0;
+    } else if (type == MSG_GONE && len == sizeof(PadMsg) && s_role == ROLE_JOIN) {
+        PadMsg m;
+        memcpy(&m, body, sizeof m);
+        const uint32_t slot = m.slot & 0xFFu;
+        if (slot && slot < MAX_PLAYERS && (int)slot != s_slot) s_gone[slot] = (tag_ok(m.slot) ? m.frame : 0u) + 1u;
+        say("player %u left (from frame %u)", slot + 1u, m.frame);
+    } else if (type == MSG_SESSION && len == 16 && s_role == ROLE_JOIN) {
+        uint32_t b[4];
         memcpy(b, body, sizeof b);
-        s_hide = b[2] != 0;
+        s_hide = b[2] & 1u;
+        s_keep = b[2] >> 1 & 1u;
+        s_rb = b[3] != 0;   /* the host's netcode */
         if (b[1] < 2u || b[1] > MAX_PLAYERS || b[0] < 1u || b[0] >= b[1]) return "the host sent a bad start";
         session_players((int)b[1], (int)b[0]);
         say("the host started: %d players, this PC is player %d", s_slots, s_slot + 1);
+    } else if (type == MSG_KEEP && len == 4 && s_role == ROLE_JOIN) {
+        s_keep = body[0] != 0;
+        say("the host chose: if the games differ, %s", s_keep ? "each goes on with its own" : "at once from the host's");
     } else if (type == MSG_PING && len == 4) {
         send_msg(p, MSG_PONG, body, 4);
     } else if (type == MSG_PONG && len == 4) {
@@ -991,7 +1234,7 @@ static const char* handle_message(Peer* p, uint32_t type, const uint8_t* body, u
     } else if (type == MSG_DELAY && len == 4) {
         uint32_t d;
         memcpy(&d, body, 4);
-        if (d <= MAX_DELAY) s_delay = (int)d;
+        if (d <= MAX_DELAY) s_delay = s_ping_delay = (int)d;
     }
     return NULL;
 }
@@ -1001,7 +1244,10 @@ static int handle_messages(Peer* p) {
     uint32_t type, len;
     uint8_t* body;
     while (message(p, &type, &body, &len)) {
-        if (type == MSG_STATE) return 1;
+        if (type == MSG_STATE) {   /* left for ST_LOAD */
+            if (s_role == ROLE_JOIN && s_state == ST_PLAY) s_state_in = 1;
+            return 1;
+        }
         const char* bad = handle_message(p, type, body, len);
         if (bad) { close_all(1, bad); return 0; }
         message_done(p, len);
@@ -1019,8 +1265,9 @@ static int net_poll(void) {
     }
     for (int i = 0; i < s_npeers; ++i) {
         Peer* p = &s_peer[i];
-        const int alive = pump(p);
+        const int alive = flush(p) && pump(p);
         if (!handle_messages(p)) return 0;
+        if (!alive && can_go_on()) { peer_gone(i); --i; continue; }
         if (!alive) {
             close_all(1, s_role == ROLE_HOST ? "a player left" : "the host left");
             return 0;
@@ -1052,37 +1299,51 @@ static int net_poll(void) {
 #define DEMO_IN       0x80052E48u   /* frames until the demo */
 #define EDGE_P1       0x8003272Cu
 #define EDGE_P2       0x80032730u
-#define GLYPHS        0x80051CBCu   /* letters drawn this frame (300 at most) */
 #define BTN_START     0x0008u
 #define BTN_UP        0x0010u
 #define BTN_DOWN      0x0040u
 #define BTN_TRIANGLE  0x1000u
 #define BTN_CROSS     0x4000u
-#define MENU_LINES    6
+#define MENU_LINES    7
+#define LINE_ONLINE   5
+#define LINE_MUSIC    6
+#define MENU_Y(i)     (94 + 41 * (i))
 #define SELECTION 0x80032646u   /* the main menu's line */
 
+#define UI_ROWS 5
+#define UI_BACK 4
 enum { UI_IDLE, UI_MENU, UI_HOSTING, UI_JOINING, UI_NOTICE };
 enum { T_ONLINE, T_HOST, T_JOIN, T_BACK, T_WAITING, T_CANCEL, T_CONNECTING, T_FAILED, T_LOST, T_SEARCH, T_SETTINGS,
-       T_STARTING, T_LEAVE, T_SHOWN, T_HIDDEN, T_PORT, T_COUNT };
+       T_STARTING, T_LEAVE, T_SHOWN, T_HIDDEN, T_PORT, T_NAME, T_START, T_PLAYERS, T_WAIT_HOST, T_COUNT };
 /* in the order of language_of() */
 static const char* const s_texts[7][T_COUNT] = {
     { "ONLINE", "HOST", "JOIN", "BACK", "WAITING", "CANCEL", "CONNECTING", "CONNECTION FAILED",
-      "CONNECTION LOST", "CHOOSE A ROOM", "DIFFERENT OPTION", "STARTING", "DISCONNECT", "RIVAL SHOWN", "RIVAL HIDDEN", "PORT" },
+      "CONNECTION LOST", "CHOOSE A ROOM", "DIFFERENT OPTION", "STARTING", "DISCONNECT", "RIVAL SHOWN", "RIVAL HIDDEN", "PORT",
+      "NAME", "START", "PLAYERS", "WAIT FOR THE HOST" },
     { "EN LIGNE", "HEBERGER", "REJOINDRE", "RETOUR", "EN ATTENTE", "ANNULER", "CONNEXION", "CONNEXION ECHOUEE",
-      "CONNEXION PERDUE", "CHOISIS UNE PARTIE", "OPTION DIFFERENTE", "DEMARRAGE", "DECONNEXION", "RIVAL VISIBLE", "RIVAL CACHE", "PORT" },
+      "CONNEXION PERDUE", "CHOISIS UNE PARTIE", "OPTION DIFFERENTE", "DEMARRAGE", "DECONNEXION", "RIVAL VISIBLE", "RIVAL CACHE", "PORT",
+      "NOM", "COMMENCER", "JOUEURS", "ATTENDS LE CHEF" },
     { "ONLINE", "HOSTEN", "BEITRETEN", "ZURUECK", "WARTE", "ABBRECHEN", "VERBINDE", "VERBINDUNG GESCHEITERT",
-      "VERBINDUNG VERLOREN", "WAEHLE EIN SPIEL", "ANDERE OPTION", "START", "TRENNEN", "GEGNER SICHTBAR", "GEGNER VERBORGEN", "PORT" },
+      "VERBINDUNG VERLOREN", "WAEHLE EIN SPIEL", "ANDERE OPTION", "START", "TRENNEN", "GEGNER SICHTBAR", "GEGNER VERBORGEN", "PORT",
+      "NAME", "STARTEN", "SPIELER", "WARTE AUF DEN HOST" },
     { "EN LINEA", "CREAR", "UNIRSE", "ATRAS", "ESPERANDO", "CANCELAR", "CONECTANDO", "CONEXION FALLIDA",
-      "CONEXION PERDIDA", "ELIGE UNA SALA", "OPCION DISTINTA", "EMPEZANDO", "DESCONECTAR", "RIVAL VISIBLE", "RIVAL OCULTO", "PUERTO" },
+      "CONEXION PERDIDA", "ELIGE UNA SALA", "OPCION DISTINTA", "EMPEZANDO", "DESCONECTAR", "RIVAL VISIBLE", "RIVAL OCULTO", "PUERTO",
+      "NOMBRE", "EMPEZAR", "JUGADORES", "ESPERA AL ANFITRION" },
     { "ONLINE", "OSPITA", "UNISCITI", "INDIETRO", "IN ATTESA", "ANNULLA", "CONNESSIONE", "CONNESSIONE FALLITA",
-      "CONNESSIONE PERSA", "SCEGLI UNA STANZA", "OPZIONE DIVERSA", "SI COMINCIA", "DISCONNETTI", "RIVALE VISIBILE", "RIVALE NASCOSTO", "PORTA" },
+      "CONNESSIONE PERSA", "SCEGLI UNA STANZA", "OPZIONE DIVERSA", "SI COMINCIA", "DISCONNETTI", "RIVALE VISIBILE", "RIVALE NASCOSTO", "PORTA",
+      "NOME", "INIZIA", "GIOCATORI", "ASPETTA CHI OSPITA" },
     { "ONLINE", "HOSTEN", "DEELNEMEN", "TERUG", "WACHTEN", "ANNULEREN", "VERBINDEN", "VERBINDING MISLUKT",
-      "VERBINDING VERBROKEN", "KIES EEN SPEL", "ANDERE OPTIE", "STARTEN", "VERBREKEN", "RIVAAL ZICHTBAAR", "RIVAAL VERBORGEN", "POORT" },
+      "VERBINDING VERBROKEN", "KIES EEN SPEL", "ANDERE OPTIE", "STARTEN", "VERBREKEN", "RIVAAL ZICHTBAAR", "RIVAAL VERBORGEN", "POORT",
+      "NAAM", "BEGINNEN", "SPELERS", "WACHT OP DE HOST" },
     { "ONLINE", "VAERT", "DELTAG", "TILBAGE", "VENTER", "ANNULLER", "FORBINDER", "FORBINDELSE FEJLEDE",
-      "FORBINDELSE TABT", "VAELG ET RUM", "ANDEN INDSTILLING", "STARTER", "AFBRYD", "RIVAL VIST", "RIVAL SKJULT", "PORT" },
+      "FORBINDELSE TABT", "VAELG ET RUM", "ANDEN INDSTILLING", "STARTER", "AFBRYD", "RIVAL VIST", "RIVAL SKJULT", "PORT",
+      "NAVN", "START", "SPILLERE", "VENT PAA VAERTEN" },
 };
 
 static int s_ui = UI_IDLE, s_ui_sel;
+/* The music page works with other PCs too: the music is the console's, so all
+ * hear the same and all move the page; part of the state sent and put back. */
+static struct { int32_t page, sel, track, on, other; } s_mu;   /* track: chosen; on: playing; other: not the menu's */
 static uint32_t s_ui_frame;                  /* pad hook calls */
 static uint32_t s_menu_seen = 0x80000000u;   /* s_ui_frame when the main menu was last drawn */
 static int s_notice_text;
@@ -1118,7 +1379,8 @@ static int session_on(void) { return s_state != ST_OFF && s_state != ST_DEAD; }
 
 static void notice(int text) {
     s_ui = UI_NOTICE;
-    s_ui_sel = 3;
+    s_mu.page = 0;
+    s_ui_sel = UI_BACK;
     s_notice_text = text;
     s_notice_more[0] = 0;
 }
@@ -1132,39 +1394,152 @@ static void open_join_window(void) {
     if (t) CloseHandle(t); else s_window_open = 0;
 }
 
+/* host, somebody is there and checked */
+static int ui_can_start(void) {
+    if (s_role != ROLE_HOST || s_state != ST_WAIT || !s_npeers) return 0;
+    for (int i = 0; i < s_npeers; ++i) if (!s_peer[i].ready) return 0;
+    return 1;
+}
+/* This PC's name, written in the menu's own line: with the keyboard, or with the pad
+ * (up and down another letter, right one more, left one less). Enter or Cross: done. */
+static int s_naming;
+static char s_new_name[NAME_CAP];
+#define NAME_LETTERS 12
+static int key_is_down(void) {               /* the keyboard moves the pad too: not then */
+    for (int k = 8; k < 0xF0; ++k) if (GetAsyncKeyState(k) & 0x8000) return 1;
+    return 0;
+}
+static void naming_end(void) {
+    char t[NAME_CAP];
+    s_naming = 0;
+    tj_game_letters(t, sizeof t, s_new_name);
+    if (t[0]) psx_mod_set_player_name(t);
+}
+static void naming_keys(void) {              /* once a picture */
+    static uint8_t was[256];
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    size_t n = strlen(s_new_name);
+    for (int k = 8; k < 0xF0; ++k) {
+        const uint8_t down = pid == GetCurrentProcessId() && (GetAsyncKeyState(k) & 0x8000) != 0;
+        const int hit = down && !was[k];
+        was[k] = down;
+        if (!hit || !s_naming) continue;
+        char c = 0;
+        if ((k >= 'A' && k <= 'Z') || (k >= '0' && k <= '9')) c = (char)k;
+        else if (k >= VK_NUMPAD0 && k <= VK_NUMPAD9) c = (char)('0' + k - VK_NUMPAD0);
+        else if (k == VK_SPACE && n && s_new_name[n - 1] != ' ') c = ' ';
+        else if (k == VK_OEM_MINUS || k == VK_SUBTRACT) c = '-';
+        else if (k == VK_BACK && n) s_new_name[--n] = 0;
+        else if (k == VK_RETURN) { naming_end(); return; }
+        if (c && n < NAME_LETTERS) { s_new_name[n++] = c; s_new_name[n] = 0; }
+    }
+}
+static int s_naming_quiet;                   /* pictures without a key, after one */
+static void naming_pad(uint32_t pad) {
+    static const char set[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    if (s_naming_quiet < 8) return;
+    size_t n = strlen(s_new_name);
+    if (pad & (BTN_UP | BTN_DOWN)) {
+        const char* at = n ? strchr(set, s_new_name[n - 1]) : NULL;
+        if (!n) ++n;
+        s_new_name[n] = 0;
+        s_new_name[n - 1] = at && *at ? set[(at - set + (pad & BTN_UP ? 1 : 35)) % 36] : 'A';
+    } else if (pad & 0x20u && n < NAME_LETTERS) { s_new_name[n] = 'A'; s_new_name[n + 1] = 0; }
+    else if (pad & 0x80u && n) s_new_name[n - 1] = 0;
+    else if (pad & (BTN_CROSS | BTN_TRIANGLE)) naming_end();
+}
+
+static void music_row(int i, char* out, size_t cap);
 /* one line of the page shown: its text ("" empty), 1 when it can be chosen */
 static int ui_row(int i, char* out, size_t cap) {
     out[0] = 0;
+    if (s_mu.page) {
+        music_row(i, out, cap);
+        if (i == 3) snprintf(out, cap, "%s", ui_text(T_BACK));
+        return i == 1 || i == 3;
+    }
     switch (s_ui) {
     case UI_MENU: {
-        const int t[] = { T_HOST, T_JOIN, hide_wanted() ? T_HIDDEN : T_SHOWN, T_BACK };
-        if (i < 4) snprintf(out, cap, "%s", ui_text(t[i]));
-        return i < 4;
+        const int t[] = { T_HOST, T_JOIN, hide_wanted() ? T_HIDDEN : T_SHOWN, T_NAME, T_BACK };
+        if (i == 3) {
+            char n[NAME_CAP];
+            tj_game_letters(n, sizeof n, s_naming ? s_new_name : own_name());
+            snprintf(out, cap, "%s %s%s", ui_text(T_NAME), n, s_naming && s_ui_frame & 16u ? "-" : "");
+        } else if (i < UI_ROWS) snprintf(out, cap, "%s", ui_text(t[i]));
+        return i < UI_ROWS;
     }
     case UI_HOSTING:
     case UI_JOINING: {
-        const int go = s_state == ST_PING || s_state == ST_SAVE || s_state == ST_SEND || s_state == ST_RELOAD || (s_state == ST_LOAD && s_join_loading);
-        if (i == 0) snprintf(out, cap, "%s", ui_text(go ? T_STARTING : s_ui == UI_HOSTING ? T_WAITING : session_on() ? T_CONNECTING : T_SEARCH));
-        if (i == 1 && s_ui == UI_HOSTING && !go) snprintf(out, cap, "%s %d", ui_text(T_PORT), s_port);
-        if (i == 3) snprintf(out, cap, "%s", ui_text(T_CANCEL));
-        return i == 3;
+        const int go = s_state == ST_PING || s_state == ST_SAVE || s_state == ST_SEND || s_state == ST_DRAIN || s_state == ST_RELOAD || (s_state == ST_LOAD && s_join_loading);
+        int n = 0;
+        while (n < MAX_PLAYERS && s_names[n][0]) ++n;
+        if (s_ui == UI_HOSTING && n > s_npeers + 1) n = s_npeers + 1;
+        if (i == 0 && n > 1 && !go) snprintf(out, cap, "%d %s%s%s", n, ui_text(T_PLAYERS), s_ui == UI_HOSTING ? "" : " - ", s_ui == UI_HOSTING ? "" : ui_text(T_WAIT_HOST));
+        else if (i == 0) snprintf(out, cap, "%s", ui_text(go ? T_STARTING : s_ui == UI_HOSTING ? T_WAITING : session_on() ? T_CONNECTING : T_SEARCH));
+        if (i == 1 && n < 2 && s_ui == UI_HOSTING && !go) snprintf(out, cap, "%s %d", ui_text(T_PORT), s_port);
+        if ((i == 1 || i == 2) && n > 1)             /* two names a line */
+            for (int k = 2 * i - 2; k < 2 * i && k < n; ++k) {
+                char t[NAME_CAP];
+                tj_game_letters(t, sizeof t, s_names[k]);
+                snprintf(out + strlen(out), cap - strlen(out), "%s%s", k & 1 ? " - " : "", t);
+            }
+        if (i == 3 && ui_can_start()) snprintf(out, cap, "%s", ui_text(T_START));
+        if (i == UI_BACK) snprintf(out, cap, "%s", ui_text(T_CANCEL));
+        return i == UI_BACK || (i == 3 && ui_can_start());
     }
     case UI_NOTICE:
         if (i == 0) snprintf(out, cap, "%s", ui_text(s_notice_text));
         if (i == 1) snprintf(out, cap, "%s", s_notice_more);
-        if (i == 3) snprintf(out, cap, "%s", ui_text(T_BACK));
-        return i == 3;
+        if (i == UI_BACK) snprintf(out, cap, "%s", ui_text(T_BACK));
+        return i == UI_BACK;
     }
     return 0;
 }
 
+/* ---- the music page: every track of MUSIC1.XAR, with the game's own player ------ */
+#define FN_MUSIC_STOP 0x80016BC0u    /* (0) */
+#define FN_MUSIC_PLAY 0x8001870Cu    /* (track, volume, again and again, 0; 1) */
+#define MUSIC_VOLUME  0x80032624u    /* the options' */
+enum { M_MUSIC, M_MENU, M_HOUSE, M_SPECIAL, M_CREDITS, M_JINGLE, M_STOPPED };
+static const char* const s_music_texts[7][M_STOPPED + 1] = {
+    { "MUSIC", "MENU", "HOUSE", "SPECIAL LEVEL", "CREDITS", "JINGLE", "STOPPED" },
+    { "MUSIQUE", "MENU", "MAISON", "NIVEAU SPECIAL", "CREDITS", "JINGLE", "ARRET" },
+    { "MUSIK", "MENU", "HAUS", "SPEZIALLEVEL", "CREDITS", "JINGLE", "GESTOPPT" },
+    { "MUSICA", "MENU", "CASA", "NIVEL ESPECIAL", "CREDITOS", "JINGLE", "PARADA" },
+    { "MUSICA", "MENU", "CASA", "LIVELLO SPECIALE", "TITOLI", "JINGLE", "FERMA" },
+    { "MUZIEK", "MENU", "HUIS", "SPECIAAL LEVEL", "CREDITS", "JINGLE", "GESTOPT" },
+    { "MUSIK", "MENU", "HUS", "SPECIEL BANE", "CREDITS", "JINGLE", "STOPPET" },
+};
+/* the levels play one of the five HOUSE ones, by chance; three have their own */
+static const struct { uint8_t track, name, number; } s_tracks[] = {
+    { 61, M_MENU, 0 }, { 25, M_HOUSE, 1 }, { 17, M_HOUSE, 2 }, { 33, M_HOUSE, 3 }, { 13, M_HOUSE, 4 }, { 29, M_HOUSE, 5 },
+    { 21, M_SPECIAL, 1 }, { 69, M_SPECIAL, 2 }, { 73, M_SPECIAL, 3 }, { 53, M_CREDITS, 0 },
+    { 1, M_JINGLE, 1 }, { 9, M_JINGLE, 2 }, { 37, M_JINGLE, 3 }, { 5, M_JINGLE, 4 }, { 41, M_JINGLE, 5 } };
+#define TRACKS ((int)(sizeof s_tracks / sizeof *s_tracks))
+#define MUSIC_LANGUAGE 0x80032620u
+static const char* music_text(int t) {
+    const uint32_t l = psx_mod_read_word(MUSIC_LANGUAGE);
+    return s_music_texts[l < 7u ? l : 0u][t];
+}
+void tj_music_name(int i, char* out, size_t cap) {
+    if (s_tracks[i].number) snprintf(out, cap, "%s %d", music_text(s_tracks[i].name), s_tracks[i].number);
+    else snprintf(out, cap, "%s", music_text(s_tracks[i].name));
+}
+static void music_row(int i, char* out, size_t cap) {
+    if (i == 0) snprintf(out, cap, "%s   %d-%d", music_text(M_MUSIC), s_mu.track + 1, TRACKS);
+    if (i == 1) tj_music_name(s_mu.track, out, cap);
+    if (i == 2 && !s_mu.on) snprintf(out, cap, "%s", music_text(M_STOPPED));
+}
+
 /* the text drawer's arguments for a line of ours */
+static int s_text_high;                 /* the main menu's own lines: narrower than high; 0: as wide */
 static void text_args(struct CPUState* cpu, uint32_t sp, uint32_t text, int x, int y, int size, int grey, int shining) {
     cpu->gpr[4] = text;
     cpu->gpr[5] = (uint32_t)x;
     cpu->gpr[6] = (uint32_t)y;
     cpu->gpr[7] = (uint32_t)size;
-    psx_mod_write_word(sp + 16u, (uint32_t)size);
+    psx_mod_write_word(sp + 16u, (uint32_t)(s_text_high ? s_text_high : size));
     psx_mod_write_word(sp + 20u, (uint32_t)grey);
     psx_mod_write_word(sp + 24u, (uint32_t)shining);
     psx_mod_write_word(sp + 28u, 1u);
@@ -1176,9 +1551,13 @@ static void guest_string(uint32_t at, const char* s) {
 }
 #define TEXT_X  250
 #define LINE_Y(i) (112 + 46 * (i))
-static int text_size(const char* s) {   /* long lines in smaller letters: the menu repaints 340 columns */
+/* What is written left of the panel's repainted part (it follows Tom's body) stays
+ * there on every page after: long lines in narrower letters. */
+#define TEXT_WIDE 322
+static int s_text_size = 35;            /* the biggest; the main menu's own lines are smaller */
+static int text_size(const char* s) {
     const int n = (int)strlen(s);
-    return n * 35 > 350 ? 336 / n : 35;
+    return n * s_text_size > TEXT_WIDE ? TEXT_WIDE / n : s_text_size;
 }
 
 extern int g_psx_call_bail;
@@ -1198,7 +1577,7 @@ static int guest_call(struct CPUState* cpu, uint32_t fn, const char* text, int y
         cpu->gpr[5] = (uint32_t)a1;
     }
     cpu->pc = 0;
-    s_in_text = 1;
+    tj_busy(&s_in_text, 1, 0);
     psx_dispatch_call(cpu, fn, gpr[31]);
     s_in_text = 0;
     if (g_psx_call_bail || cpu->pc != 0) return 0;
@@ -1217,17 +1596,33 @@ static int text_filter(struct CPUState* cpu, uint32_t address) {
     const uint32_t sp = cpu->gpr[29];
     const int sel = (int16_t)psx_mod_read_half(SELECTION);
     s_menu_seen = s_ui_frame;
-    if (s_ui != UI_IDLE && s_state != ST_PLAY) {
+    if (s_mu.page || (s_ui != UI_IDLE && s_state != ST_PLAY)) {
         char t[48];
         if (i == 0 && ui_row(5, t, sizeof t), t[0] && !guest_call(cpu, FN_TEXT, t, LINE_Y(5), 0, 0, 0)) return 0;
         const int can = ui_row(i, t, sizeof t);
         if (!t[0]) return 1;   /* nothing on this line */
         guest_string(cpu->gpr[4], t);
-        text_args(cpu, sp, cpu->gpr[4], TEXT_X, LINE_Y(i) + 22, text_size(t), 0, can && i == s_ui_sel);
+        text_args(cpu, sp, cpu->gpr[4], TEXT_X, LINE_Y(i) + 22, text_size(t), 0, can && i == (s_mu.page ? s_mu.sel : s_ui_sel));
         return 0;
     }
-    if (i == 0 && !guest_call(cpu, FN_TEXT, ui_text(s_state == ST_PLAY ? T_LEAVE : T_ONLINE), LINE_Y(5), sel == 5, 0, 0)) return 0;
-    cpu->gpr[6] = (uint32_t)LINE_Y(i);
+    if (i == 0) {
+        s_text_size = (int)cpu->gpr[7];
+        s_text_high = (int)psx_mod_read_word(sp + 16u);
+        const int ok = guest_call(cpu, FN_TEXT, ui_text(s_state == ST_PLAY ? T_LEAVE : T_ONLINE), MENU_Y(LINE_ONLINE), sel == LINE_ONLINE, 0, 0) &&
+                       guest_call(cpu, FN_TEXT, music_text(M_MUSIC), MENU_Y(LINE_MUSIC), sel == LINE_MUSIC, 0, 0);
+        s_text_size = 35;
+        s_text_high = 0;
+        if (!ok) return 0;
+    }
+    cpu->gpr[6] = (uint32_t)MENU_Y(i);
+    if (i == 1 && tj_big_memory()) {     /* TWO PLAYER: up to four play now */
+        static const char* const k[] = {"MULTIPLAYER", "MULTIJOUEUR", "MEHRSPIELER", "MULTIJUGADOR", "MULTIGIOCATORE", "MULTIPLAYER", "MULTIPLAYER"};
+        const uint32_t l = psx_mod_read_word(0x80032620u);
+        const char* const t = k[l < 7u ? l : 0u];
+        const int n = (int)strlen(t);
+        guest_string(cpu->gpr[4], t);
+        if (n * (int)cpu->gpr[7] > TEXT_WIDE) cpu->gpr[7] = (uint32_t)(TEXT_WIDE / n);
+    }
     if (s_state == ST_PLAY && (i == 0 || i == 2)) {   /* not with two PCs */
         psx_mod_write_word(sp + 20u, 1u);
         psx_mod_write_word(sp + 24u, 0u);
@@ -1239,13 +1634,60 @@ static int text_filter(struct CPUState* cpu, uint32_t address) {
 static int move_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     if ((cpu->gpr[31] | 0x80000000u) != RA_MOVE) return 0;
-    if (s_ui != UI_IDLE && s_state != ST_PLAY) { cpu->gpr[2] = cpu->gpr[5]; return 1; }
-    cpu->gpr[7] = MENU_LINES - 1;
+    if (s_mu.page || (s_ui != UI_IDLE && s_state != ST_PLAY)) { cpu->gpr[2] = cpu->gpr[5]; return 1; }
+    cpu->gpr[7] = LINE_MUSIC;
     if (s_state == ST_PLAY) psx_mod_write_word(EDGE_P1, psx_mod_read_word(EDGE_P1) | psx_mod_read_word(EDGE_P2));
     return 0;
 }
 
 static void sound(struct CPUState* cpu, int id) { (void)guest_call(cpu, FN_SOUND, NULL, 0, 0, id, 15); }
+
+static void music_play(struct CPUState* cpu, int track, int again) {
+    uint32_t gpr[32];
+    const uint32_t hi = cpu->hi, lo = cpu->lo, pc = cpu->pc, stop = track < 0;
+    for (int step = 0; step < (stop ? 1 : 2); ++step) {
+        memcpy(gpr, cpu->gpr, sizeof gpr);
+        cpu->gpr[29] = gpr[29] - 64u;
+        cpu->gpr[4] = step ? (uint32_t)track : 0u;
+        cpu->gpr[5] = psx_mod_read_word(MUSIC_VOLUME) * 1638u & 0xFFFEu;
+        cpu->gpr[6] = (uint32_t)again;
+        cpu->gpr[7] = 0;
+        psx_mod_write_word(cpu->gpr[29] + 16u, 1u);
+        cpu->pc = 0;
+        psx_dispatch_call(cpu, step ? FN_MUSIC_PLAY : FN_MUSIC_STOP, gpr[31]);
+        if (g_psx_call_bail || cpu->pc != 0) return;
+        memcpy(cpu->gpr, gpr, sizeof gpr);
+        cpu->hi = hi; cpu->lo = lo; cpu->pc = pc;
+    }
+}
+static void music_track(struct CPUState* cpu) {
+    s_mu.on = 1;
+    s_mu.other = s_mu.track != 0;
+    music_play(cpu, s_tracks[s_mu.track].track, s_tracks[s_mu.track].name != M_JINGLE);
+}
+/* The track that plays, from where on the disc the player started it (as
+ * FN_MUSIC_PLAY works it out); -1: none of ours. For the pause menu, that has
+ * the ones that play on and on: tj_music_count of them. */
+#define MUSIC_FILES   0x800334F8u
+int tj_music_count(void) { int n = 0; while (n < TRACKS && s_tracks[n].name != M_JINGLE) ++n; return n; }
+int tj_music_now(struct CPUState* cpu) {
+    const uint32_t stream = psx_mod_read_word(cpu->gpr[28] + 408u);
+    const uint32_t obj = stream >= 0x80010000u && stream < 0x80800000u ? psx_mod_read_word(stream + 16u) : 0u;
+    if (obj < 0x80010000u || obj >= 0x80800000u) return -1;
+    for (int i = 0; i < tj_music_count(); ++i) {
+        const uint32_t t = s_tracks[i].track, f = psx_mod_read_word(MUSIC_FILES + 4u * (t & 3u));
+        if (f < 0x80010000u || f >= 0x80800000u) return -1;
+        const uint32_t shift = psx_mod_read_half(f + 6u), part = t >> 2 & psx_mod_read_half(f + 8u);
+        const uint32_t at = f + psx_mod_read_half(f + 10u + 2u * part) + 2u * (t >> (shift + 2u));
+        const uint32_t sector = psx_mod_read_word(f) + ((uint32_t)psx_mod_read_half(at) << shift) + part + 150u;
+        const uint32_t v[3] = { sector / 4500u, sector / 75u % 60u, sector % 75u };
+        int same = 1;
+        for (uint32_t k = 0; k < 3u; ++k) if (psx_mod_read_byte(obj + 20u + k) != (v[k] / 10u << 4 | v[k] % 10u)) same = 0;
+        if (same) return i;
+    }
+    return -1;
+}
+void tj_music_set(struct CPUState* cpu, int i) { music_play(cpu, s_tracks[i].track, 1); }
 
 static void ui_close(void) {
     s_ui = UI_IDLE;
@@ -1257,16 +1699,48 @@ static int action_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     if ((cpu->gpr[31] | 0x80000000u) != RA_ACTION) return 0;
     const int sel = (int16_t)psx_mod_read_half(SELECTION);
+    uint32_t pad = cpu->gpr[4] & 0xFFFFu;
+    if (s_state == ST_PLAY) pad = (psx_mod_read_word(EDGE_P1) | psx_mod_read_word(EDGE_P2)) & 0xFFFFu;
+    if (s_mu.page) {                     /* left and right: another track; Cross on it: stop, play */
+        psx_mod_write_word(DEMO_IN, 1800u);
+        if (pad & (BTN_UP | BTN_DOWN)) {
+            s_mu.sel = 4 - s_mu.sel;
+            sound(cpu, 2);
+        } else if (pad & (0x20u | 0x80u)) {
+            s_mu.sel = 1;
+            s_mu.track = (s_mu.track + (pad & 0x80u ? TRACKS - 1 : 1)) % TRACKS;
+            music_track(cpu);
+        } else if (pad & BTN_CROSS && s_mu.sel == 1) {
+            if (s_mu.on) { s_mu.on = 0; s_mu.other = 1; music_play(cpu, -1, 0); }
+            else music_track(cpu);
+        } else if (pad & (BTN_TRIANGLE | BTN_CROSS)) {
+            sound(cpu, 4);
+            if (s_mu.other) music_play(cpu, s_tracks[0].track, 1);
+            s_mu.page = 0;
+        }
+        cpu->gpr[2] = 0;
+        return 1;
+    }
+    if (sel == LINE_MUSIC && (s_ui == UI_IDLE || s_state == ST_PLAY) && (pad & (BTN_CROSS | BTN_TRIANGLE)) == BTN_CROSS) {
+        s_mu.page = s_mu.sel = s_mu.on = 1;
+        s_mu.track = s_mu.other = 0;
+        sound(cpu, 5);
+        psx_mod_write_word(DEMO_IN, 1800u);
+        cpu->gpr[2] = 0;
+        return 1;
+    }
     if (s_state == ST_PLAY) {
         const uint32_t p1 = psx_mod_read_word(EDGE_P1), p2 = psx_mod_read_word(EDGE_P2);
         psx_mod_write_word(DEMO_IN, 1800u);
         cpu->gpr[4] = (p1 | p2) & (BTN_CROSS | BTN_TRIANGLE);
         if (cpu->gpr[4] != BTN_CROSS) return 0;
-        if (sel == 5 && ((s_slot ? p2 : p1) & BTN_CROSS) && !psx_modrb_resimulating()) tj_online_cancel();
-        if (sel == 0 || sel == 2 || sel == 5) { cpu->gpr[2] = 0; return 1; }
+        int own = 0;                         /* which PC pressed it */
+        for (uint32_t k = 1; k < 10u && k <= s_frame; ++k)
+            own |= s_have[s_slot][(s_frame - k) % RING] == s_frame - k + 1u && !(s_pad[s_slot][(s_frame - k) % RING].buttons & BTN_CROSS);
+        if (sel == 5 && own && !psx_modrb_resimulating()) tj_online_cancel();
+        if (sel == 0 || sel == 2 || sel >= 5) { cpu->gpr[2] = 0; return 1; }
         return 0;
     }
-    const uint32_t pad = cpu->gpr[4] & 0xFFFFu;
     if (s_ui == UI_IDLE) {
         if (sel != 5 || pad != BTN_CROSS) return 0;
         s_ui = UI_MENU;
@@ -1276,9 +1750,16 @@ static int action_filter(struct CPUState* cpu, uint32_t address) {
         cpu->gpr[2] = 0;
         return 1;
     }
-    psx_mod_write_word(DEMO_IN, 1800u);
-    if (s_ui == UI_MENU && (pad & (BTN_UP | BTN_DOWN))) {
-        s_ui_sel = (s_ui_sel + (pad & BTN_UP ? 3 : 1)) % 4;
+    if (s_naming || s_naming_quiet < 8) {
+        if (s_naming) naming_pad(pad);
+        cpu->gpr[2] = 0;
+        return 1;
+    }
+    if (s_ui == UI_HOSTING && (pad & (BTN_UP | BTN_DOWN)) && ui_can_start()) {
+        s_ui_sel = 7 - s_ui_sel;
+        sound(cpu, 2);
+    } else if (s_ui == UI_MENU && (pad & (BTN_UP | BTN_DOWN))) {
+        s_ui_sel = (s_ui_sel + (pad & BTN_UP ? UI_ROWS - 1 : 1)) % UI_ROWS;
         sound(cpu, 2);
     } else if (pad & BTN_TRIANGLE) {
         if (s_ui == UI_MENU) s_ui = UI_IDLE;
@@ -1287,11 +1768,16 @@ static int action_filter(struct CPUState* cpu, uint32_t address) {
     } else if (pad & BTN_CROSS) {
         sound(cpu, 5);
         if (s_ui == UI_MENU) {
-            if (s_ui_sel == 0) { s_ui = UI_HOSTING; s_ui_sel = 3; tj_online_host(0); }
-            else if (s_ui_sel == 1) { s_ui = UI_JOINING; s_ui_sel = 3; open_join_window(); }
+            if (s_ui_sel == 0) { s_ui = UI_HOSTING; s_ui_sel = UI_BACK; s_autostart = 0; tj_online_host(0); }
+            else if (s_ui_sel == 1) { s_ui = UI_JOINING; s_ui_sel = UI_BACK; open_join_window(); }
             else if (s_ui_sel == 2) s_hide_choice = !hide_wanted();
-            else s_ui = UI_IDLE;
-        } else {
+            else if (s_ui_sel == 3) {
+                s_naming = 1;
+                tj_game_letters(s_new_name, sizeof s_new_name, own_name());
+                s_new_name[NAME_LETTERS] = 0;
+            } else s_ui = UI_IDLE;
+        } else if (s_ui == UI_HOSTING && s_ui_sel == 3 && ui_can_start()) s_start_wanted = 1;
+        else {
             ui_close();
             s_ui = UI_MENU;
             s_ui_sel = 0;
@@ -1303,12 +1789,16 @@ static int action_filter(struct CPUState* cpu, uint32_t address) {
 
 /* once a frame: what the session's changes mean for the menu and the match */
 static void ui_tick(void) {
-    static int s_window_was;
+    static int s_window_was, could;
     s_ui_frame++;
+    if (s_ui == UI_MENU) naming_keys();
+    if (s_naming && s_ui != UI_MENU) s_naming = 0;
+    s_naming_quiet = !(s_naming || s_naming_quiet < 8) ? 8 : key_is_down() ? 0 : s_naming_quiet + (s_naming_quiet < 8);
+    if (s_ui == UI_HOSTING && ui_can_start() != could) s_ui_sel = (could = !could) ? 3 : UI_BACK;
     const int st = tj_online_status();
     if (st != s_last_status) {
-        if (st == TJ_ONLINE_WAITING) s_ui = UI_HOSTING, s_ui_sel = 3;
-        if (st == TJ_ONLINE_CONNECTING) s_ui = UI_JOINING, s_ui_sel = 3;
+        if (st == TJ_ONLINE_WAITING) s_ui = UI_HOSTING, s_ui_sel = UI_BACK;
+        if (st == TJ_ONLINE_CONNECTING) s_ui = UI_JOINING, s_ui_sel = UI_BACK;
         if (st == TJ_ONLINE_PLAYING) s_ui = UI_IDLE;
         if (st == TJ_ONLINE_FAILED) {
             notice(s_mismatch[0] ? T_SETTINGS : s_last_status == TJ_ONLINE_PLAYING ? T_LOST : T_FAILED);
@@ -1326,7 +1816,7 @@ static void ui_tick(void) {
         if (!session_on()) { s_view = -1; view_session(0); }
     }
     if (s_abort_match && !session_on()) {
-        if (main_menu_shown()) s_abort_match = 0;
+        if (main_menu_shown()) { s_abort_match = 0; if (s_order.n) g_tj_four.n = 2; s_order.n = 0; }
         else if (in_match()) psx_mod_write_word(0x800653B4u, 1u);   /* leave the match, as the pause menu's QUIT does */
     }
 }
@@ -1467,7 +1957,7 @@ static void udp_send_slot(Peer* to, int slot) {
     UdpPads u;
     memset(&u, 0, sizeof u);
     u.magic = UDP_MAGIC;
-    u.slot = (uint32_t)slot;
+    u.slot = PAD_TAG(slot);
     u.newest = newest1 - 1u;
     u.sent_ms = GetTickCount();
     u.echo_ms = to->peer_ms;
@@ -1504,7 +1994,8 @@ static void udp_pump(void) {
         int fl = sizeof from;
         const int n = recvfrom(s_udp, (char*)&u, sizeof u, 0, (struct sockaddr*)&from, &fl);
         if (n == SOCKET_ERROR) return;
-        if (n != (int)sizeof u || u.magic != UDP_MAGIC || u.slot >= MAX_PLAYERS) continue;
+        if (n != (int)sizeof u || u.magic != UDP_MAGIC || !tag_ok(u.slot)) continue;
+        u.slot &= 0xFFu;
         {   /* test: a bad network (TJ_ONLINE_UDPDROP = percent of packets lost) */
             static int s_drop = -1;
             if (s_drop < 0) { const char* v = getenv("TJ_ONLINE_UDPDROP"); s_drop = v && v[0] ? atoi(v) : 0; }
@@ -1596,10 +2087,13 @@ static int wait_remote(uint32_t frame) {
     int resent = 0;
     while (!remote_ready(frame)) {
         if (!net_poll()) return 0;
+        if (s_state_in) return 0;   /* the host sent the game again */
         if (remote_ready(frame)) break;
-        if (GetTickCount() - t0 > 10000) {
+        if (GetTickCount() - t0 > (s_role == ROLE_JOIN && s_slots > 2 ? 15000u : 10000u)) {
             int who = 0;
             for (int s = 0; s < s_slots; ++s) if (s != s_slot && !slot_ready(s, frame)) { who = s + 1; break; }
+            Peer* stuck = peer_of_slot(who - 1);
+            if (stuck && can_go_on()) { peer_gone((int)(stuck - s_peer)); continue; }
             char why[64];
             snprintf(why, sizeof why, "player %d stopped answering", who);
             close_all(1, why);
@@ -1620,23 +2114,58 @@ static void neutral(PSXModPad* p) {
 
 /* the state the plugins keep outside the PlayStation's memory, at each tick */
 #define STATES 32u
-static struct { uint8_t* data; uint32_t tick; } s_states[STATES];
+static struct { uint8_t* data; uint32_t tick, local; } s_states[STATES];
 static uint32_t host_state_size(void) { return tj_state_size() + tj_state_more_size(); }
 static void host_state_get(uint8_t* out) { tj_state_save(out); tj_state_more_save(out + tj_state_size()); }
 static void host_state_put(const uint8_t* in) { tj_state_load(in); tj_state_more_load(in + tj_state_size()); }
+/* What goes with the state the host sends: taken at the instant the console's
+ * is, and put back at the instant that is restored -- by the host too. Some
+ * frames later the 60 fps' half step could be the other one, and the two PCs
+ * went on one step apart. */
+static uint8_t* s_start_state;
+/* between two pictures: while the game waits for the drawing or the screen. In
+ * the middle of a picture the lists it was filling and what the plugins hold for
+ * them would not match. */
+static int state_site(uint32_t pc) {
+    pc |= 0x80000000u;
+    return !session_on() || pc == 0x80013948u || (pc >= 0x8001E7D0u && pc < 0x8001E830u);
+}
+static void state_hook(int restored) {
+    if (restored) tj_busy_none();
+    if (!restored && s_state == ST_SEND) {
+        if (!s_start_state) s_start_state = malloc(host_state_size());
+        if (s_start_state) host_state_get(s_start_state);
+    } else if (restored && s_start_state && (s_state == ST_RELOAD || (s_state == ST_LOAD && s_join_loading))) {
+        host_state_put(s_start_state);
+        free(s_start_state);
+        s_start_state = NULL;
+    }
+}
 
 /* the machine went back: tick T holds the frames below T, frame T is next */
+static double s_rb_replay_ms, s_rb_replay_start;
+static uint32_t s_rb_replay_frames;
+static double rb_now_ms(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1000.0 / (double)f.QuadPart; }
+static uint32_t s_rb_inside;         /* rewinds asked for in the middle of a call of ours */
 static void rb_loaded(uint32_t tick) {
+    s_rb_replay_start = rb_now_ms();
     s_frame = tick;
+    s_rb_inside += tj_busy_none() != 0;
     const uint32_t i = tick % STATES;
-    if (s_states[i].tick == tick + 1u && s_states[i].data) host_state_put(s_states[i].data);
+    if (s_states[i].tick == tick + 1u && s_states[i].data) {
+        host_state_put(s_states[i].data);
+        if (s_states[i].local == tj_state_local_size()) tj_state_local_load(s_states[i].data + host_state_size());
+    }
     else say("rollback: the plugins' state of tick %u is missing", tick);
 }
 static void rb_saved(uint32_t tick) {
     const uint32_t i = tick % STATES;
-    if (!s_states[i].data) s_states[i].data = malloc(host_state_size() + 16u);
+    if (s_states[i].data && s_states[i].local != tj_state_local_size()) { free(s_states[i].data); s_states[i].data = NULL; }
+    if (!s_states[i].data) s_states[i].data = malloc(host_state_size() + tj_state_local_size() + 16u);
     if (!s_states[i].data) return;
+    s_states[i].local = tj_state_local_size();
     host_state_get(s_states[i].data);
+    tj_state_local_save(s_states[i].data + host_state_size());
     s_states[i].tick = tick + 1u;
 }
 
@@ -1645,7 +2174,7 @@ static void rb_saved(uint32_t tick) {
  * and its pad buffers part, with no rollback to correct them). */
 static int pad_same(const PSXModPad* a, const PSXModPad* b) {
     return a->buttons == b->buttons && a->lx == b->lx && a->ly == b->ly && a->rx == b->rx && a->ry == b->ry &&
-           a->analog == b->analog;
+           a->analog == b->analog && a->connected == b->connected;
 }
 
 static uint32_t rb_crc(void) {
@@ -1656,14 +2185,37 @@ static uint32_t rb_crc(void) {
         if (to) { a = to - 4u; continue; }
         h = (h ^ psx_mod_read_word(a)) * 16777619u;
     }
+    for (int i = 0; tj_players() > 2 && k_more[i][0]; ++i)
+        for (uint32_t a = k_more[i][0]; a < k_more[i][1]; a += 4) h = (h ^ psx_mod_read_word(a)) * 16777619u;
     return h;
 }
 
 /* the game's buttons of a frame. The session's first frames go from the main
  * menu into the game's TWO PLAYER mode by themselves, the same on both PCs. */
+static struct { int32_t mask; } s_lost;      /* the game's players whose PC is gone */
 static void frame_pads(PSXModPad pads[2], const PSXModPad* all, uint32_t f) {
-    for (int i = 0; i < 2; ++i) { pads[i] = all[i]; pads[i].connected = 1; }
-    if (f < 40u) {
+    const int menu = psx_mod_read_word(MENU_CODE_AT) == MENU_CODE;
+    if (menu) {                              /* between two matches: the ones left move up */
+        int n = 0, was = s_order.n;
+        for (int i = 0; i < was; ++i) if (all[s_order.slot[i]].connected) s_order.slot[n++] = s_order.slot[i];
+        if (n != was) {
+            s_order.n = n;
+            g_tj_four.n = n < 2 ? 2 : n;
+            if (!psx_modrb_resimulating()) say("%d players from here on", n);
+        }
+    }
+    s_lost.mask = 0;
+    for (int i = 0; i < MAX_PLAYERS; ++i) {
+        PSXModPad p;
+        if (i < s_order.n) p = all[s_order.slot[i]]; else neutral(&p);
+        if (!p.connected) s_lost.mask |= 1 << i;
+        p.connected = 1;
+        if (i < 2) pads[i] = p; else s_extra[i - 2] = p;
+    }
+    if (g_tj_pauser >= 2) { pads[1] = s_extra[g_tj_pauser - 2]; tj_pauser_pad(&pads[1]); }
+    else if (menu && !tj_four_page_shown())  /* in the menus the third and fourth move what the second does */
+        for (int i = 0; i < 2; ++i) pads[1].buttons &= s_extra[i].buttons;
+    if (f < 40u && s_epoch == 1u) {
         for (int i = 0; i < 2; ++i) { neutral(&pads[i]); pads[i].connected = 1; }
         if (f >= 2u && f < 34u) psx_mod_write_half(SELECTION, 1u);
         if (f >= 28u && f < 32u) pads[0].buttons = (uint16_t)~0x4000u;
@@ -1698,22 +2250,26 @@ static void rb_step(PSXModPad pads[2], PSXModPad mine) {
         for (int s = 0; s < MAX_PLAYERS; ++s) { neutral(&s_last[s]); s_last_frame[s] = 0; }
         s_rb_rollbacks = s_rb_deepest = s_rb_stalls = s_rb_guessed = s_rb_slowed = 0;
         s_rb_ahead_avg = 0.0f;
-        s_rb_dumped = 0;
         memset(s_rbc_mine_f, 0, sizeof s_rbc_mine_f);
-        for (int i = 0; i < MAX_PEERS; ++i) { memset(s_peer[i].rbc_f, 0, sizeof s_peer[i].rbc_f); s_peer[i].ahead = 0.0f; }
+        for (int i = 0; i < MAX_PEERS; ++i) { memset(s_peer[i].rbc_f, 0, sizeof s_peer[i].rbc_f); s_peer[i].ahead = 0.0f; s_peer[i].differs = 0; }
         s_rbc_sent = 0;
         for (int s = 0; s < MAX_PLAYERS; ++s)
             for (int i = 0; i < s_delay; i++) s_at[s][i % RING] = GetTickCount();
-        say("rollback play, %d players (own buttons %d frame late, window %d frames)", s_slots, RB_LOCAL_DELAY, RB_WINDOW);
+        say("rollback play, %d players (own buttons %d frames late, window %d frames)", s_slots, RB_LOCAL_DELAY, RB_WINDOW);
     }
     const int resim = psx_modrb_resimulating();
+    if (!resim && s_rb_replay_start > 0.0) {   /* a replay just ended */
+        s_rb_replay_ms += rb_now_ms() - s_rb_replay_start;
+        s_rb_replay_start = 0.0;
+    }
+    if (resim) s_rb_replay_frames++;
     if (!net_poll()) return;
     if (!resim) {   /* this player's buttons, fixed once sent */
         const uint32_t ahead = s_frame + (uint32_t)RB_LOCAL_DELAY;
         while ((int32_t)(ahead - s_last_sent) > 0) {
             s_last_sent++;
             local_store(s_last_sent, &mine);
-            PadMsg m = { s_last_sent, (uint32_t)s_slot, mine };
+            PadMsg m = { s_last_sent, PAD_TAG(s_slot), mine };
             if (!send_msg_all(MSG_PAD, &m, sizeof m)) { close_all(1, "the connection broke"); return; }
         }
         udp_send();
@@ -1734,14 +2290,49 @@ static void rb_step(PSXModPad pads[2], PSXModPad mine) {
         float peer_ahead = 1e9f;
         for (int i = 0; i < s_npeers; ++i) if (s_peer[i].ahead < peer_ahead) peer_ahead = s_peer[i].ahead;
         if (!s_npeers) peer_ahead = s_rb_ahead_avg;
-        const float lead = (s_rb_ahead_avg - peer_ahead) * 0.5f;   /* frames */
-        if (lead >= 0.75f && s_frame > 120u) {
+        float lead = (s_rb_ahead_avg - peer_ahead) * 0.5f;   /* frames */
+        {   /* test: this PC believes it is so many frames further, outside a match */
+            static float test = -1.0f;
+            if (test < 0.0f) { const char* v = getenv("TJ_ONLINE_LEAD"); test = v ? (float)atof(v) : 0.0f; }
+            if (test > 0.0f && !in_match()) lead = test;
+        }
+        if (!in_match() && s_frame > 120u) {
+            /* loading, the book, the menus: catch up (a still picture hides it), so a
+             * match starts with the PCs together and needs no slowing while the players
+             * move (a level takes each PC its own time to load). The sound is made with
+             * the pictures: only what is stored of it may be used up, or the music slows
+             * down (the slower PC is a frame or more behind all the time: giving way to
+             * it with every picture was three quarters of the speed, for good). */
+            extern void psx_mod_pacer_shift_ms(double ms);
+            double fill = 0.0, target = 0.0, corr;
+            uint64_t under, over;
+            int legacy = 1, rate;
+            const int sound = psx_audio_out_stats(&fill, &target, &under, &over, &corr, &legacy, &rate) && !legacy;
+            const double spare = sound ? fill - target * 0.6 : 16.0;
+            if (lead >= 1.0f && spare > 0.0) {
+                const double ms = lead > 2.0f ? 16.0 : (double)lead * 4.0;
+                psx_mod_pacer_shift_ms(ms < spare ? ms : spare);
+                s_rb_slowed++;
+            }
+        } else if (lead >= 0.75f && s_frame > 120u) {
             extern void psx_mod_pacer_shift_ms(double ms);
             psx_mod_pacer_shift_ms(lead > 4.0f ? 2.0 : (double)lead * 0.5);   /* the frame cadence, half a ms per frame of lead */
             s_rb_slowed++;
         }
     }
-    if (!resim && bad != 0xFFFFFFFFu) {
+    {   /* test (TJ_ONLINE_REDO): one frame back every time a frame of a match ends in the middle of a drawing of ours */
+        static int s_redo = -1;
+        extern int g_tj_pass, tj_letters_waiting(void);
+        static int s_redo_pass;          /* 2: the views of players 3 and 4 only, 3: the same, marks put back; 4, 5: the message's letters */
+        if (s_redo < 0) { s_redo = env_on("TJ_ONLINE_REDO"); s_redo_pass = s_redo ? *getenv("TJ_ONLINE_REDO") - '1' : 0; }
+        if (s_redo && !resim && bad == 0xFFFFFFFFu && s_frame > 60u && in_match() && (s_redo_pass > 2 ? tj_letters_waiting() : s_redo_pass ? g_tj_pass : tj_busy_any())) {
+            static uint32_t n;
+            bad = s_frame - 1u;
+            say("test: frame %u done again (%u), extra views %d", bad, ++n, g_tj_pass);
+        }
+    }
+    if (!resim && bad != 0xFFFFFFFFu && s_rb_refused && s_keep && in_match()) s_rb_refused = 0;
+    if (!resim && bad != 0xFFFFFFFFu && !s_rb_refused) {
         /* frame `bad` was played with a wrong guess: back to the tick that
          * holds the frames below it, at the end of this boundary */
         /* (a tick without a snapshot: from the newest one before it; the
@@ -1753,11 +2344,20 @@ static void rb_step(PSXModPad pads[2], PSXModPad mine) {
             say("rollback refused: frame %u wrong, now %u, tick %u, snapshots %u (failed %u), loads %u (failed %u), held %d",
                 bad, s_frame, psx_modrb_tick(), (unsigned)st.saves, (unsigned)st.save_failures, (unsigned)st.loads,
                 (unsigned)st.load_failures, psx_modrb_can_rewind(bad));
-            close_all(1, "the game could not go back far enough");
-            return;
+            if (s_keep && in_match()) {      /* what was played stays played, here */
+                for (uint32_t g = bad; g < s_frame; ++g) for (int s = 0; s < s_slots; ++s)
+                    if (s != s_slot && slot_ready(s, g)) s_used[s][g % RING] = s_pad[s][g % RING];
+            } else {
+            /* not the end: all go on from the host's game, sent again (the
+             * frames until it comes are played on, and then replaced) */
+            s_rb_refused = 1;
+            if (s_role == ROLE_HOST) { s_resync_wanted = 1; s_resync_at = GetTickCount() - 4000u; }
+            else { const uint32_t z = s_frame; send_msg_all(MSG_RESYNC, &z, 4); }
+            }
+        } else {
+            s_rb_rollbacks++;
+            if (s_frame - from > s_rb_deepest) s_rb_deepest = s_frame - from;
         }
-        s_rb_rollbacks++;
-        if (s_frame - from > s_rb_deepest) s_rb_deepest = s_frame - from;
     }
     /* this frame's buttons */
     const uint32_t f = s_frame;
@@ -1822,11 +2422,19 @@ static void rb_step(PSXModPad pads[2], PSXModPad mine) {
     if (!resim && f && f % 600u == 0u) {
         float peer_ahead = 0.0f;
         for (int i = 0; i < s_npeers; ++i) if (s_peer[i].ahead > peer_ahead) peer_ahead = s_peer[i].ahead;
+        if (s_rb_inside) say("rollback: %u of them in the middle of a drawing of ours", s_rb_inside);
         say("rollback: %u rollbacks so far (deepest %u frames), %u frames guessed, %u waits, %u frames slowed; %.1f frames ahead of the confirmed ones (others up to %.1f)",
             s_rb_rollbacks, s_rb_deepest, s_rb_guessed, s_rb_stalls, s_rb_slowed, s_rb_ahead_avg, peer_ahead);
+        PsxModRbStats st;
+        psx_modrb_get_stats(&st);
+        say("rollback cost: snapshot %.2f ms each, rewind %.2f ms, replay %.2f ms per frame replayed",
+            st.saves ? st.save_ms / (double)st.saves : 0.0, st.loads ? st.load_ms / (double)st.loads : 0.0,
+            s_rb_replay_frames ? s_rb_replay_ms / (double)s_rb_replay_frames : 0.0);
     }
     s_frame++;
     test_ko();
+    test_arm(); test_say();
+    test_split();
 }
 #endif
 
@@ -1834,6 +2442,16 @@ static void rb_step(PSXModPad pads[2], PSXModPad mine) {
 static void online_pads(PSXModPad pads[2]) {
     take_request();
     if (!psx_modrb_resimulating()) ui_tick();
+    if (s_view >= 0 && session_on() && in_match()) {   /* the own view: Jerry's is the upper one, whoever moves him */
+        const int v = g_tj_four.n > 2 ? me() : (me() & 1) ^ tj_cast_swapped();
+        if (v != s_view) { s_view = v; view_session(1); }
+    }
+    if (g_tj_pauser >= 2 && !session_on()) {           /* here too: who paused moves the pause */
+        if (!psx_mod_read_player_pad(g_tj_pauser, &pads[1])) neutral(&pads[1]);
+        pads[1].connected = 1;
+        pads[1].buttons = (uint16_t)~tj_four_buttons(g_tj_pauser);
+        tj_pauser_pad(&pads[1]);
+    }
     {   /* with no controller on port 2 the game greys TWO PLAYER; while the
          * online page or a session needs it, port 2 has one */
         extern void sio_set_pad_connected(int slot, int connected);
@@ -1866,7 +2484,7 @@ static void online_pads(PSXModPad pads[2]) {
         static uint16_t s_b;
         if (s_autopad < 0) s_autopad = env_on("TJ_ONLINE_AUTOPAD") ? atoi(getenv("TJ_ONLINE_AUTOPAD")) : 0;
         if (s_autopad && s_state == ST_PLAY && !psx_modrb_resimulating()) {
-            if (s_n++ % 20u == 0u) {
+            if (s_n++ % (s_autopad == 3 ? 90u : 20u) == 0u) {   /* 3: long walks, through the doors */
                 static const uint16_t k[] = { 0x10u, 0x20u, 0x40u, 0x80u, 0x30u, 0x60u, 0xC0u, 0x90u };
                 s_r = s_r * 1103515245u + 12345u + (uint32_t)s_slot;
                 s_b = k[(s_r >> 16) & 7u];
@@ -1875,7 +2493,30 @@ static void online_pads(PSXModPad pads[2]) {
             /* menus and the book: Cross now and then */
             if (in_match()) { mine.buttons = (uint16_t)~s_b; mine.analog = 0; }
             else if (s_autopad == 1) mine.buttons = !s_slot && s_n % 60u < 6u && !main_menu_shown() ? (uint16_t)~BTN_CROSS : 0xFFFFu;
+            if (s_autopad == 3 && s_r >> 4 && (s_n / 7u + (uint32_t)s_slot) & 1u) mine.buttons &= (uint16_t)~0x0001u;   /* SELECT on and off, loading too: rollbacks */
         }
+    }
+    if (!psx_modrb_resimulating()) tj_settings_pad(&mine);
+    if (s_state == ST_PLAY && !psx_modrb_resimulating()) {
+        /* The games differ (a check did not match): both go on from the
+         * host's game, sent again -- a moment's pause instead of two
+         * different games until the end */
+        keep_tick();
+        const int later = s_keep && in_match();
+        if (s_resync_wanted && !later && s_role == ROLE_HOST && GetTickCount() - s_resync_at > 3000) {
+            s_resync_wanted = 0;
+            s_resync_at = GetTickCount();
+            psx_modrb_disable();
+            say("the games differ: sending the host's game again (frame %u)", s_frame);
+            s_state = ST_SAVE;
+        } else if (s_state_in && s_role == ROLE_JOIN) {
+            s_state_in = 0;
+            psx_modrb_disable();
+            s_join_loading = 0;
+            say("the host sends its game again (frame %u)", s_frame);
+            s_state = ST_LOAD;
+        }
+        if (!later) s_resync_wanted = 0;
     }
     switch (s_state) {
     case ST_WAIT:
@@ -1903,6 +2544,7 @@ static void online_pads(PSXModPad pads[2]) {
             int d = (int)((rtt_max / 2 + FRAME_MS - 1) / FRAME_MS) + 2;
             s_delay = d < MIN_DELAY ? MIN_DELAY : d > MAX_DELAY ? MAX_DELAY : d;
         }
+        s_ping_delay = s_delay;
         uint32_t d = (uint32_t)s_delay;
         send_msg_all(MSG_DELAY, &d, 4);
         say("ping %u ms: buttons %u frames late", (unsigned)rtt_max, d);
@@ -1919,29 +2561,57 @@ static void online_pads(PSXModPad pads[2]) {
         uint8_t* data = NULL;
         size_t size = 0;
         if (!psx_mod_state_read(STATE_SLOT, &data, &size)) { close_all(1, "could not read the state"); return; }
-        /* the message: the plugins' own state, then the console's */
+        /* the message: the plugins' own state (its size, then packed), then
+         * the console's (already packed) */
         const uint32_t own = host_state_size();
-        uint8_t* m = malloc(4u + own + size);
-        int ok = m != NULL;
+        const uint8_t* raw = s_start_state;           /* state_hook's */
+        uLongf packed = compressBound(own);
+        uint8_t* m = malloc(8u + packed + size);
+        int ok = m != NULL && raw != NULL;
         if (ok) {
+            ok = compress2(m + 8, &packed, raw, own, 1) == Z_OK;
+        }
+        if (ok) {
+            const uint32_t pk = (uint32_t)packed;
             memcpy(m, &own, 4);
-            host_state_get(m + 4);
-            memcpy(m + 4u + own, data, size);
-            ok = send_msg_all(MSG_STATE, m, (uint32_t)(4u + own + size));
+            memcpy(m + 4, &pk, 4);
+            memcpy(m + 8u + pk, data, size);
+            ok = send_msg_all(MSG_STATE, m, (uint32_t)(8u + pk + size));
         }
         free(m);
         if (!ok) { free(data); close_all(1, "could not send the state"); return; }
+        s_epoch++;   /* the buttons after this state are the new start's */
+        say("state queued (%u + %u bytes)", (unsigned)size, (unsigned)packed);
+        s_send_data = data;
+        s_send_size = size;
+        s_send_start = GetTickCount();
+        s_state = ST_DRAIN;
+        neutral(&pads[0]); neutral(&pads[1]);
+        return;
+    }
+    case ST_DRAIN: {   /* host: the game goes on while the network takes the state */
+        neutral(&pads[0]); neutral(&pads[1]);
+        if (!net_poll()) { free(s_send_data); s_send_data = NULL; return; }
+        if (tx_pending()) {
+            if (GetTickCount() - s_send_start > 120000) {
+                free(s_send_data); s_send_data = NULL;
+                close_all(1, "the other player does not take the state");
+            }
+            return;
+        }
         /* The host loads the state it sent, as the other PC does: what a
          * state does not hold (the disc's and the sound chip's progress
          * inside their current work) then restarts the same on both. */
-        if (!psx_mod_state_load(data, size)) { free(data); close_all(1, "could not reload the state"); return; }
-        free(data);
-        say("state sent (%u + %u bytes)", (unsigned)size, own);
+        const int loaded = psx_mod_state_load(s_send_data, s_send_size);
+        free(s_send_data); s_send_data = NULL;
+        if (!loaded) { close_all(1, "could not reload the state"); return; }
+        say("state sent in %u ms", (unsigned)(GetTickCount() - s_send_start));
         s_state = ST_RELOAD;
         return;
     }
     case ST_RELOAD:   /* host: its own load of the state sent */
         if (psx_mod_state_pending()) return;
+        s_rb_refused = 0;
         say("state reloaded, playing (buttons %d frames late)", s_delay);
         s_state = ST_PLAY;
         s_frame = 0;
@@ -1952,18 +2622,24 @@ static void online_pads(PSXModPad pads[2]) {
             s_join_loading = 0;
             s_state = ST_PLAY;
             s_frame = 0;
+            s_rb_refused = 0;
             say("state loaded, playing (buttons %d frames late)", s_delay);
             break;   /* the first frame after the load: lockstep frame 0 */
         }
         if (!net_poll()) return;   /* hello, settings, the start, pings, the delay */
         Peer* h = &s_peer[0];
-        uint32_t type, len, own;
+        uint32_t type, len, own = 0, pk = 0;
         uint8_t* body;
         if (!message(h, &type, &body, &len) || type != MSG_STATE) return;
-        if (len > 4) memcpy(&own, body, 4);
-        if (len <= 4 || own != host_state_size() || len <= 4u + own) { close_all(1, "the other player has a different version of the mod"); return; }
-        if (!psx_mod_state_load(body + 4u + own, len - 4u - own)) { close_all(1, "could not load the state"); return; }
-        host_state_put(body + 4);
+        if (len > 8) { memcpy(&own, body, 4); memcpy(&pk, body + 4, 4); }
+        if (len <= 8 || own != host_state_size() || pk >= len - 8u) { close_all(1, "the other player has a different version of the mod"); return; }
+        uint8_t* raw = malloc(own);
+        uLongf got = own;
+        if (!raw || uncompress(raw, &got, body + 8, pk) != Z_OK || got != own) { free(raw); close_all(1, "the host's state is damaged"); return; }
+        if (!psx_mod_state_load(body + 8u + pk, len - 8u - pk)) { free(raw); close_all(1, "could not load the state"); return; }
+        free(s_start_state);
+        s_start_state = raw;                          /* put with the console's */
+        s_epoch++;
         s_join_loading = 1;
         message_done(h, len);
         return;
@@ -1973,12 +2649,16 @@ static void online_pads(PSXModPad pads[2]) {
     default:
         return;
     }
-    if (s_frame == 0 && !psx_modrb_resimulating()) s_ui = UI_IDLE;
+    if (s_frame == 0 && !psx_modrb_resimulating()) { s_ui = UI_IDLE; s_mu.page = 0; }
 
     /* lockstep: send this player's buttons for frame + delay, play frame
      * with every player's buttons of frame (neutral before the delay) */
     if (s_frame == 0 && !(s_rb && psx_modrb_enabled())) {
-        if (s_rb) s_delay = RB_LOCAL_DELAY;
+        if (s_rb) {
+            const int want = s_ping_delay - 1;
+            s_rb_local = want < 2 ? 2 : want > 4 ? 4 : want;
+            s_delay = s_rb_local;
+        }
         memset(s_have, 0, sizeof s_have);
         memset(s_newest, 0, sizeof s_newest);
         for (int s = 0; s < MAX_PLAYERS; ++s)
@@ -1988,6 +2668,7 @@ static void online_pads(PSXModPad pads[2]) {
                 s_at[s][i % RING] = 0;
                 s_newest[s] = (uint32_t)s_delay;
             }
+        for (int s = 0; s < MAX_PLAYERS; ++s) if (s_gone[s]) s_gone[s] = 1u;
         s_last_sent = (uint32_t)s_delay - 1u;
         s_send_delay = s_delay;
         s_delay_drop_at = GetTickCount() + 3000;
@@ -2015,7 +2696,7 @@ static void online_pads(PSXModPad pads[2]) {
     while ((int32_t)(ahead - s_last_sent) > 0) {
         s_last_sent++;
         local_store(s_last_sent, &mine);
-        PadMsg m = { s_last_sent, (uint32_t)s_slot, mine };
+        PadMsg m = { s_last_sent, PAD_TAG(s_slot), mine };
         if (!send_msg_all(MSG_PAD, &m, sizeof m)) { close_all(1, "the connection broke"); return; }
     }
     udp_send();
@@ -2050,7 +2731,8 @@ static void online_pads(PSXModPad pads[2]) {
         s_crc_frame = s_frame;
         if (env_on("TJ_ONLINE_DUMP")) {   /* test: the RAM of each check, to compare */
             char path[96];
-            snprintf(path, sizeof path, "online_ram_p%d_%u.bin", s_slot + 1, s_frame);
+            static int s_dumps;
+            snprintf(path, sizeof path, "online_ram_p%d_%02d_%u.bin", s_slot + 1, s_dumps++, s_frame);
             FILE* f = fopen(path, "wb");
             if (f) {
                 for (uint32_t a = 0x80000000u, top = CHECK_END; a < top; a += 4) {
@@ -2075,6 +2757,8 @@ static void online_pads(PSXModPad pads[2]) {
     }
     s_frame++;
     test_ko();
+    test_arm(); test_say();
+    test_split();
 }
 #endif
 
@@ -2170,17 +2854,32 @@ static void view_session(int on) {
         psx_mod_set_area_remap(-1, -1, -1, -1, 0);
         return;
     }
-    const int *own = k_view_rows[s_view & 1], *other = k_view_rows[(s_view ^ 1) & 1];
+    const int row = g_tj_four.n > 2 ? s_view >> 1 : s_view & 1;
+    const int *own = k_view_rows[row], *other = k_view_rows[row ^ 1];
     psx_mod_set_area_pitch(240);
     psx_mod_set_hidden_area(other[0], other[1]);
     psx_mod_set_hidden_line(119);   /* the line between the views (with the countdown's letters) */
     psx_mod_set_area_remap(own[0], own[1], own[0] + VIEW_LINE0 - own[2], own[1] + VIEW_LINE0 - own[2], VIEW_LINE0 - own[2]);
 }
 
+/* The other player's health (portrait and bar, drawn in its hidden view; x
+ * in the game's 512-wide HUD):
+ * shown in the own view, as low again as the HUD is high, under it. -> the
+ * lines to move it, or 0 when nothing is to be shown. */
+#define OTHER_HUD_DROP 44
+int tj_online_other_hud_dy(int x) {
+    if (s_view < 0 || !in_match() || tj_players() > 2) return 0;   /* (more than two: tomjerry_over.c) */
+    /* only the portrait's side (Jerry's on the left, Tom's on the right): not
+     * what the other holds, nor its button prompts */
+    if (((s_view ^ 1) & 1) ? x < 256 : x >= 256) return 0;
+    return VIEW_LINE0 - k_view_rows[(s_view ^ 1) & 1][2] + OTHER_HUD_DROP;
+}
+
 void tj_online_close_centre(struct CPUState* cpu) {
     if (s_view < 0) return;
-    const uint32_t own = psx_mod_read_word(0x8006CA20u + 4u * (uint32_t)s_view);
     const uint32_t at = cpu->gpr[29] + 16u;
+    if (g_tj_four.n > 2) { cpu->gpr[7] = 256u; psx_mod_write_word(at, 120u); return; }
+    const uint32_t own = psx_mod_read_word(0x8006CA20u + 4u * (uint32_t)(s_view & 1));
     const int x = (int16_t)psx_mod_read_half(own + 308u), y = (int16_t)psx_mod_read_half(own + 310u);
     if ((int)cpu->gpr[7] == x && (int)psx_mod_read_word(at) == y)      /* on the own character */
         psx_mod_write_word(at, (uint32_t)(y + VIEW_LINE0 - k_view_rows[s_view][2]));
@@ -2193,10 +2892,12 @@ void tj_online_close_centre(struct CPUState* cpu) {
 /* WIN! and LOSE! are drawn over the whole picture, each at the height of its
  * player's view: show the own one, where the own view is now. */
 #define FN_BANNER   0x80049020u     /* (x, y, word, ..., 28(sp) kind: 1 the result) */
+int g_tj_word_view = -1;     /* whose word it is, for tomjerry_four.c: the height is this PC's own from here on */
 static int banner_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
-    if (s_view < 0 || psx_mod_read_word(FN_BANNER) != 0x27BDFFC8u || psx_mod_read_word(cpu->gpr[29] + 28u) != 1u) return 0;
-    const int of = (int)cpu->gpr[5] >= 120;      /* y 40: Jerry's, 150: Tom's */
+    if (s_view < 0 || tj_players() > 2 || psx_mod_read_word(FN_BANNER) != 0x27BDFFC8u || psx_mod_read_word(cpu->gpr[29] + 28u) != 1u) return 0;
+    const int of = (int)cpu->gpr[5] >= 120;      /* y 40: the first's, 150: the second's */
+    g_tj_word_view = of;
     cpu->gpr[5] = of == (s_view & 1) ? cpu->gpr[5] + (uint32_t)(VIEW_LINE0 - k_view_rows[of][2]) : 400u;
     return 0;
 }
@@ -2205,6 +2906,20 @@ static void online_activate(void) {
     static int s_active;
     if (s_active) return;
     s_active = 1;
+    {   /* (as Toy Story Racer) the console's waits a PC has no need of, the
+         * same on every PC: the draw lists taken at once (dma_gpu_ll.c), so
+         * the game no longer polls the GPU while the console would be sending
+         * them; the controller's bytes in a few cycles (sio.c), so its pad
+         * routine no longer reads the port's status thousands of times a
+         * frame. TJ_LLINSTANT=0 / TJ_SIOFAST=0: the console's timing (tests) */
+        extern int g_dma_gpu_ll_instant;
+        extern uint32_t g_sio_baud_cycles, g_sio_ack_cycles;
+        const char* q = getenv("TJ_LLINSTANT");
+        g_dma_gpu_ll_instant = !(q && q[0] == '0');
+        q = getenv("TJ_SIOFAST");
+        const unsigned div = q && q[0] ? (unsigned)atoi(q) : 1u;   /* 8 (as Toy Story Racer) loses the pad here; 2-4 gain nothing measurable */
+        if (div > 1u) { g_sio_baud_cycles = 1088u / div; g_sio_ack_cycles = 170u / div; }
+    }
     fprintf(stdout, "TOMJERRY ONLINE PLAY ACTIVATED\n");
     fflush(stdout);
     psx_mod_set_pad_hook(online_pads);
@@ -2215,13 +2930,31 @@ static void online_activate(void) {
     if (!role || !role[0]) return;
     int port = TJ_ONLINE_PORT;
     if ((v = getenv("TJ_ONLINE_PORT")) && atoi(v) > 0) port = atoi(v);
+    s_autostart = (v = getenv("TJ_ONLINE_PLAYERS")) && atoi(v) > 1 ? atoi(v) : 2;
+    if ((v = getenv("TJ_ONLINE_NAME")) && v[0]) s_test_name = v;
     if (!strcmp(role, "host")) tj_online_host(port);
     else if (!strcmp(role, "join")) tj_online_join((v = getenv("TJ_ONLINE_ADDR")) && v[0] ? v : "127.0.0.1", port);
 }
 
 int tj_online_playing(void) { return s_state == ST_PLAY; }
+int tj_online_session(void) { return s_state == ST_PLAY || s_state == ST_RELOAD || (s_state == ST_LOAD && s_join_loading); }
+int tj_online_slot(void) { return me(); }
+int tj_online_view(void) { return s_view; }
+int tj_online_page(void) { return s_ui != UI_IDLE || s_mu.page; }
+int tj_online_lost(int player) { return s_state == ST_PLAY && s_lost.mask >> player & 1; }
+int tj_online_pad(int player, PSXModPad* out) {
+    if (!session_on() || player < 2 || player > 3) return 0;
+    if (s_state == ST_PLAY) *out = s_extra[player - 2]; else neutral(out);
+    return 1;
+}
+void tj_online_name(int player, char* out, size_t cap) {
+    out[0] = 0;
+    if (player < s_order.n) tj_game_letters(out, cap, s_names[s_order.slot[player] & 3]);
+    if (!out[0]) snprintf(out, cap, "%d", player + 1);
+}
 
 PSX_MOD_CONSTRUCTOR(psx_register_tomjerry_online_plugin) {
+    psx_mod_option_live(PACKAGE, "online", "resync");
     InitializeCriticalSection(&s_req_lock);
     const char* v;
     if ((v = getenv("TJ_ONLINE_DELAY")) && v[0] && atoi(v) >= 0 && atoi(v) <= MAX_DELAY) {
@@ -2229,12 +2962,26 @@ PSX_MOD_CONSTRUCTOR(psx_register_tomjerry_online_plugin) {
         s_delay_fixed = 1;
     }
     (void)psx_mod_register_activation_plugin("tomjerry.online", online_activate);
+    tj_state_add_more(&s_mu, sizeof s_mu);
+    tj_state_add_more(&s_order, sizeof s_order);
+    tj_state_add_more(&s_lost, sizeof s_lost);
+    tj_state_add_more(s_extra, sizeof s_extra);
+    psx_mod_set_state_hook(state_hook);
+    psx_mod_set_state_site(state_site);
     (void)psx_mod_register_function_filter_plugin("tomjerry.online", FN_TEXT, text_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.online", FN_BANNER, banner_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.online", FN_MOVE, move_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.online", FN_ACTION, action_filter);
 }
 #else
+int g_tj_word_view = -1;
 int tj_online_playing(void) { return 0; }
+int tj_online_session(void) { return 0; }
+int tj_online_slot(void) { return 0; }
+int tj_online_view(void) { return -1; }
+int tj_online_page(void) { return 0; }
+int tj_online_lost(int player) { (void)player; return 0; }
+int tj_online_pad(int player, PSXModPad* out) { (void)player; (void)out; return 0; }
+void tj_online_name(int player, char* out, size_t cap) { (void)player; (void)cap; out[0] = 0; }
 #endif
 

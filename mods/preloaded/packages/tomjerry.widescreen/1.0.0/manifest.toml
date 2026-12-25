@@ -13,9 +13,10 @@ game_id = "SLES-03181"
 [[feature]]
 id = "widescreen"
 name = "Widescreen"
-description = "Disabled by default. Renders a wider field of view instead of stretching the 4:3 picture. Menus and videos stay 4:3."
+description = "Always on: pick the screen's shape below. A wider shape shows more of the room instead of stretching the 4:3 picture. Menus and videos stay 4:3. Online, each player keeps their own shape."
 group = "Display"
-default_enabled = false
+default_enabled = true
+locked = true
 
 [[feature]]
 id = "sixty-fps"
@@ -36,6 +37,13 @@ id = "instant-loading"
 name = "Instant loading"
 description = "Loads levels, menus and graphics straight from the extracted game files instead of at CD-ROM speed. Music and videos still play in real time."
 group = "Loading"
+default_enabled = true
+
+[[feature]]
+id = "characters"
+name = "Other characters"
+description = "Play as the characters nobody could play: Quackers the duckling in Jerry's place, Spike the dog or Toodles the cat in Tom's. Each has the moves, strength and weapons of the one replaced. All of them also have costumes: those of the game's own pictures and others in the style of the later games (needs the 8 MB memory). With two players, each chooses on the TWO PLAYER page with Square, Tom and Jerry included; the choice here is for one player."
+group = "Game"
 default_enabled = true
 
 [[feature]]
@@ -71,7 +79,7 @@ id = "native-renderer"
 name = "Native 3D renderer"
 description = "Rooms and furniture are drawn from the game's models with floating-point positions, perspective-correct textures and a depth buffer, instead of the PS1's integer projection: no wobbling, no warped textures, no polygons sorted wrongly. Works with the Vulkan and OpenGL renderers."
 group = "Display"
-default_enabled = false
+default_enabled = true
 
 [[feature]]
 id = "dpad-movement"
@@ -86,6 +94,11 @@ name = "No PS1 memory limit"
 description = "The game gets 8 MB of RAM instead of 2 and its memory for levels grows from about 1.5 MB to 6 MB: bigger levels, more furniture and more rooms without running out of memory. Savestates made with this on and off do not load into each other."
 group = "Game"
 default_enabled = true
+
+[[constraint]]
+feature = "characters"
+kind = "requires_feature"
+requires_feature = "instant-loading"
 
 [[constraint]]
 feature = "random-items"
@@ -139,7 +152,7 @@ default_enabled = false
 feature = "widescreen"
 id = "aspect"
 label = "Aspect ratio"
-description = "Fit follows the shape of the window, starting from 16:9. The other choices are fixed."
+description = "Fit follows the shape of the window, starting from 16:9. The other choices are fixed; 4:3 is the original picture."
 group = "Display"
 type = "choice"
 default = "fit"
@@ -147,6 +160,10 @@ default = "fit"
 [[option.choice]]
 value = "fit"
 label = "Fit to window"
+
+[[option.choice]]
+value = "4-3"
+label = "4:3"
 
 [[option.choice]]
 value = "16-9"
@@ -187,6 +204,116 @@ label = "65%"
 
 [[option]]
 feature = "widescreen"
+id = "hud_place"
+label = "HUD place"
+description = "Health and weapons go in the black round the picture where there already is some: online with only the own view shown, or with an aspect ratio other than the window's. No black is ever added: when the views fill the screen they stay in the picture. Every PC has its own choice."
+group = "Display"
+type = "choice"
+default = "outside"
+
+[[option.choice]]
+value = "picture"
+label = "Always in the picture"
+
+[[option.choice]]
+value = "outside"
+label = "In the black, if any"
+
+[[option]]
+feature = "widescreen"
+id = "ticker"
+label = "Power-up message"
+description = "The message that says in which room a power-up is. Original: it crosses the screen from right to left. Still: all of it at once, in the black round the picture where there is room, else in the middle. Every PC has its own choice."
+group = "Display"
+type = "choice"
+default = "scroll"
+
+[[option.choice]]
+value = "scroll"
+label = "Crosses the screen"
+
+[[option.choice]]
+value = "still"
+label = "Stands still"
+
+[[option]]
+feature = "widescreen"
+id = "button_icons"
+label = "Button icons"
+description = "The pad's buttons in the HUD and the menus. Automatic: as on the first player's controller. Every PC has its own choice."
+group = "Display"
+type = "choice"
+default = "auto"
+
+[[option.choice]]
+value = "auto"
+label = "Automatic"
+
+[[option.choice]]
+value = "playstation"
+label = "PlayStation"
+
+[[option.choice]]
+value = "xbox"
+label = "Xbox"
+
+[[option.choice]]
+value = "switch"
+label = "Nintendo Switch"
+
+[[option]]
+feature = "widescreen"
+id = "health_number"
+label = "Health as a number"
+description = "Writes the health left under its bar too, in percent. Every PC has its own choice."
+group = "Display"
+type = "choice"
+default = "off"
+
+[[option.choice]]
+value = "off"
+label = "Bar only"
+
+[[option.choice]]
+value = "on"
+label = "Bar and percentage"
+
+[[option]]
+feature = "widescreen"
+id = "menu_demo"
+label = "Demo in the main menu"
+description = "In the original game a demo match starts when the main menu is left alone for a while. Here the menu waits for you, unless you ask for the demo."
+group = "Game"
+type = "choice"
+default = "off"
+
+[[option.choice]]
+value = "off"
+label = "Does not start"
+
+[[option.choice]]
+value = "on"
+label = "After 30 seconds"
+
+[[option]]
+feature = "widescreen"
+id = "textures"
+label = "Textures"
+description = "High definition uses the pack made from the disc's own pictures (tools/hd/make_hd.py), for the menus, the characters and the levels. Without a pack the original ones are drawn. Every PC has its own choice."
+group = "Display"
+type = "choice"
+default = "hd"
+
+[[option.choice]]
+value = "hd"
+label = "High definition"
+
+[[option.choice]]
+value = "original"
+label = "Original textures"
+
+[[option]]
+feature = "widescreen"
 id = "frame_rate"
 label = "Frame rate"
 description = "30 fps runs the console on NTSC video timing, the speed the game was designed for. 25 fps is the original PAL release. Music is unchanged either way."
@@ -219,9 +346,135 @@ label = "On"
 value = "off"
 label = "Off"
 
+[[option]]
+feature = "characters"
+id = "jerry"
+label = "In Jerry's place"
+description = "Who plays as Jerry. Online, both players must choose the same."
+group = "Game"
+type = "choice"
+default = "jerry"
+
+[[option.choice]]
+value = "jerry"
+label = "Jerry"
+
+[[option.choice]]
+value = "quackers"
+label = "Quackers"
+
+[[option.choice]]
+value = "thief"
+label = "Jerry, thief"
+
+[[option.choice]]
+value = "french"
+label = "Jerry, Frenchman"
+
+[[option.choice]]
+value = "musketeer"
+label = "Jerry, musketeer"
+
+[[option.choice]]
+value = "swimmer"
+label = "Jerry, in swim shorts"
+
+[[option.choice]]
+value = "winter"
+label = "Jerry, dressed for winter"
+
+[[option.choice]]
+value = "sailor"
+label = "Jerry, sailor"
+
+[[option.choice]]
+value = "skier"
+label = "Quackers, skier"
+
+[[option.choice]]
+value = "pilot"
+label = "Quackers, airman"
+
+[[option]]
+feature = "characters"
+id = "tom"
+label = "In Tom's place"
+description = "Who plays as Tom. Online, both players must choose the same."
+group = "Game"
+type = "choice"
+default = "tom"
+
+[[option.choice]]
+value = "tom"
+label = "Tom"
+
+[[option.choice]]
+value = "spike"
+label = "Spike"
+
+[[option.choice]]
+value = "toodles"
+label = "Toodles"
+
+[[option.choice]]
+value = "police"
+label = "Tom, policeman"
+
+[[option.choice]]
+value = "tyrolean"
+label = "Tom, Tyrolean"
+
+[[option.choice]]
+value = "musketeer"
+label = "Tom, musketeer"
+
+[[option.choice]]
+value = "swimsuit"
+label = "Tom, in a swimsuit"
+
+[[option.choice]]
+value = "holiday"
+label = "Tom, on holiday"
+
+[[option.choice]]
+value = "cowboy"
+label = "Tom, cowboy"
+
+[[option.choice]]
+value = "sheriff"
+label = "Spike, sheriff"
+
+[[option.choice]]
+value = "devil"
+label = "Spike, devil"
+
+[[option.choice]]
+value = "beach"
+label = "Toodles, at the beach"
+
+[[option.choice]]
+value = "explorer"
+label = "Toodles, explorer"
+
+[[option.choice]]
+value = "gala"
+label = "Toodles, gala night"
+
+[[plugin]]
+feature = "characters"
+id = "tomjerry.characters"
+
 [[plugin]]
 feature = "widescreen"
 id = "tomjerry.widescreen"
+
+[[plugin]]
+feature = "widescreen"
+id = "tomjerry.outside"
+
+[[plugin]]
+feature = "widescreen"
+id = "tomjerry.settings"
 
 [[plugin]]
 feature = "instant-loading"
@@ -274,6 +527,27 @@ label = "Rollback"
 
 [[option]]
 feature = "online"
+id = "player_names"
+label = "Player names"
+description = "Where the players' names are shown online. In teams each name has its team's colour. Every PC has its own choice."
+group = "Online"
+type = "choice"
+default = "head"
+
+[[option.choice]]
+value = "head"
+label = "Over the head"
+
+[[option.choice]]
+value = "bar"
+label = "By the health bar"
+
+[[option.choice]]
+value = "off"
+label = "Off"
+
+[[option]]
+feature = "online"
 id = "opponent_view"
 label = "Opponent's view"
 description = "Hidden: each player sees only their own half of the split screen, so nobody knows where the other one is. The host's choice counts for both; it can also be changed in the game's ONLINE menu."
@@ -288,6 +562,23 @@ label = "Hidden"
 [[option.choice]]
 value = "shown"
 label = "Shown"
+
+[[option]]
+feature = "online"
+id = "resync"
+label = "If the games differ"
+description = "The PCs check that they are playing the same game. At once: when they differ everybody goes on from the host's, with a jump. Never in a match: no jump, each goes on with its own game, where the characters may be in other places than on the other PCs; they are put together again once the match is over. The host's choice counts for all."
+group = "Online"
+type = "choice"
+default = "now"
+
+[[option.choice]]
+value = "now"
+label = "Realign at once"
+
+[[option.choice]]
+value = "after"
+label = "Never in a match"
 
 [[plugin]]
 feature = "online"
@@ -357,6 +648,18 @@ id = "tomjerry.pad"
 [[plugin]]
 feature = "big-memory"
 id = "tomjerry.bigmemory"
+
+[[plugin]]
+feature = "big-memory"
+id = "tomjerry.over"
+
+[[plugin]]
+feature = "big-memory"
+id = "tomjerry.buttons"
+
+[[plugin]]
+feature = "big-memory"
+id = "tomjerry.emotes"
 
 # big-memory: the two buffers of draw packets, 0x16670 bytes each (0x8003F4D0),
 # become 0x46670: two wide views with everything in sight fill the original.
@@ -609,6 +912,681 @@ offset = 335964                 # 0x8004059c 4096 slots instead of 239
 expected = "ef 00 42 28"
 replace = "00 10 42 28"
 
+# Players 3 and 4: the rooms in use, 5 of 1664 bytes at 0x806F0000 (they were
+# 3 of 832), and whose an object or a character is, by the tag at +715
+# (tools/res/roompatch.py, plugins/tomjerry_four.c)
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 328276                 # 0x8003e794 lui hi of the rooms in use
+expected = "07 80 01 3c"
+replace = "6f 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 328284                 # 0x8003e79c rooms in use +830
+expected = "c6 d8 25 a0"
+replace = "3e 03 25 a0"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 328272                 # 0x8003e790 1664 bytes a slot
+expected = "80 19 03 00"
+replace = "c0 19 03 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 328304                 # 0x8003e7b0 5 slots
+expected = "03 00 42 28"
+replace = "05 00 42 28"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 336388                 # 0x80040744 lui hi of the rooms in use
+expected = "07 80 05 3c"
+replace = "6f 80 05 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 336392                 # 0x80040748 rooms in use +0
+expected = "88 d5 a5 24"
+replace = "00 00 a5 24"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 336420                 # 0x80040764 1664 bytes a slot
+expected = "80 19 03 00"
+replace = "c0 19 03 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 336508                 # 0x800407bc 5 slots
+expected = "03 00 42 28"
+replace = "05 00 42 28"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 355864                 # 0x80045358 lui hi of the rooms in use
+expected = "07 80 03 3c"
+replace = "6f 80 03 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 355868                 # 0x8004535c rooms in use +0
+expected = "88 d5 63 24"
+replace = "00 00 63 24"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 355860                 # 0x80045354 1664 bytes a slot
+expected = "80 11 02 00"
+replace = "c0 11 02 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 356084                 # 0x80045434 5 slots
+expected = "03 00 42 2c"
+replace = "05 00 42 2c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 358424                 # 0x80045d58 lui hi of the rooms in use
+expected = "07 80 03 3c"
+replace = "6f 80 03 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 358428                 # 0x80045d5c rooms in use +0
+expected = "88 d5 63 24"
+replace = "00 00 63 24"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 358420                 # 0x80045d54 1664 bytes a slot
+expected = "80 11 02 00"
+replace = "c0 11 02 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 358540                 # 0x80045dcc 5 slots
+expected = "03 00 42 2c"
+replace = "05 00 42 2c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 382016                 # 0x8004b980 lui hi of the rooms in use
+expected = "07 80 03 3c"
+replace = "6f 80 03 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 382020                 # 0x8004b984 rooms in use +0
+expected = "88 d5 63 24"
+replace = "00 00 63 24"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 382012                 # 0x8004b97c 1664 bytes a slot
+expected = "80 11 02 00"
+replace = "c0 11 02 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 382160                 # 0x8004ba10 5 slots
+expected = "03 00 42 2c"
+replace = "05 00 42 2c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398608                 # 0x8004fa50 lui hi of the rooms in use
+expected = "07 80 01 3c"
+replace = "6f 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398616                 # 0x8004fa58 rooms in use +830
+expected = "c6 d8 22 90"
+replace = "3e 03 22 90"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398668                 # 0x8004fa8c lui hi of the rooms in use
+expected = "07 80 02 3c"
+replace = "6f 80 02 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398672                 # 0x8004fa90 rooms in use +0
+expected = "88 d5 42 24"
+replace = "00 00 42 24"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398604                 # 0x8004fa4c 1664 bytes a slot
+expected = "80 19 03 00"
+replace = "c0 19 03 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398648                 # 0x8004fa78 5 slots
+expected = "03 00 42 28"
+replace = "05 00 42 28"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398692                 # 0x8004faa4 lui hi of the rooms in use
+expected = "07 80 06 3c"
+replace = "6f 80 06 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398696                 # 0x8004faa8 rooms in use +0
+expected = "88 d5 c6 24"
+replace = "00 00 c6 24"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398728                 # 0x8004fac8 lui hi of the rooms in use
+expected = "07 80 01 3c"
+replace = "6f 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398736                 # 0x8004fad0 rooms in use +830
+expected = "c6 d8 22 90"
+replace = "3e 03 22 90"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398752                 # 0x8004fae0 lui hi of the rooms in use
+expected = "07 80 01 3c"
+replace = "6f 80 01 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398760                 # 0x8004fae8 rooms in use +831
+expected = "c7 d8 22 80"
+replace = "3f 03 22 80"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398724                 # 0x8004fac4 1664 bytes a slot
+expected = "80 19 03 00"
+replace = "c0 19 03 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 398796                 # 0x8004fb0c 5 slots
+expected = "03 00 42 28"
+replace = "05 00 42 28"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 416072                 # 0x80053e88 lui hi of the rooms in use
+expected = "07 80 03 3c"
+replace = "6f 80 03 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 416076                 # 0x80053e8c rooms in use +0
+expected = "88 d5 63 24"
+replace = "00 00 63 24"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 416068                 # 0x80053e84 1664 bytes a slot
+expected = "80 11 02 00"
+replace = "c0 11 02 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 416176                 # 0x80053ef0 5 slots
+expected = "03 00 42 28"
+replace = "05 00 42 28"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 339040                 # 0x800411a0 who is in the room
+expected = "3a 03 44 94"
+replace = "48 03 44 94"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 397412                 # 0x8004f5a4 who is in the room
+expected = "3a 03 22 a6"
+replace = "48 03 22 a6"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 397808                 # 0x8004f730 who is in the room
+expected = "3a 03 43 a4"
+replace = "48 03 43 a4"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 399744                 # 0x8004fec0 who is in the room
+expected = "3a 03 a2 94"
+replace = "48 03 a2 94"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 399776                 # 0x8004fee0 who is in the room
+expected = "3a 03 42 94"
+replace = "48 03 42 94"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 399820                 # 0x8004ff0c who is in the room
+expected = "3c 03 43 94"
+replace = "4a 03 43 94"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 399836                 # 0x8004ff1c who is in the room
+expected = "3a 03 43 a4"
+replace = "48 03 43 a4"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 397400                 # 0x8004f598 by its tag
+expected = "ed 00 62 92"
+replace = "cb 02 62 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 346804                 # 0x80042ff4 by its tag
+expected = "ed 00 02 92"
+replace = "cb 02 02 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 346928                 # 0x80043070 by its tag
+expected = "ed 00 02 92"
+replace = "cb 02 02 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 352784                 # 0x80044750 by its tag
+expected = "ed 00 43 92"
+replace = "cb 02 43 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 352960                 # 0x80044800 by its tag
+expected = "ed 00 42 92"
+replace = "cb 02 42 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 353384                 # 0x800449a8 by its tag
+expected = "ed 00 42 92"
+replace = "cb 02 42 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 353876                 # 0x80044b94 by its tag
+expected = "ed 00 42 92"
+replace = "cb 02 42 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 397796                 # 0x8004f724 by its tag
+expected = "ed 00 63 92"
+replace = "cb 02 63 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 399740                 # 0x8004febc by its tag
+expected = "ed 00 84 90"
+replace = "cb 02 84 90"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 393128                 # 0x8004e4e8 by its tag
+expected = "ed 00 23 92"
+replace = "cb 02 23 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 393928                 # 0x8004e808 by its tag
+expected = "ed 00 22 92"
+replace = "cb 02 22 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 368560                 # 0x800484f0 by its tag
+expected = "ed 00 24 92"
+replace = "cb 02 24 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 408060                 # 0x80051f3c by its tag
+expected = "ed 00 43 92"
+replace = "cb 02 43 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 455336                 # 0x8005d7e8 by its tag
+expected = "ed 00 c2 90"
+replace = "cb 02 c2 90"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 455392                 # 0x8005d820 by its tag
+expected = "ed 00 c2 90"
+replace = "cb 02 c2 90"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 332124                 # 0x8003f69c whose it is: ask
+expected = "07 80 04 3c"
+replace = "f6 00 44 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 332128                 # 0x8003f6a0 whose it is: ask
+expected = "15 cb 84 24"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 332132                 # 0x8003f6a4 whose it is: ask
+expected = "f6 00 43 92"
+replace = "97 0b 01 0c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 332136                 # 0x8003f6a8 whose it is: ask
+expected = "00 00 82 90"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 332140                 # 0x8003f6ac whose it is: ask
+expected = "07 80 10 3c"
+replace = "21 80 40 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 332144                 # 0x8003f6b0 whose it is: ask
+expected = "50 ce 10 26"
+replace = "21 18 80 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 332148                 # 0x8003f6b4 whose it is: ask
+expected = "02 00 62 14"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 332152                 # 0x8003f6b8 whose it is: ask
+expected = "00 00 00 00"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 332156                 # 0x8003f6bc whose it is: ask
+expected = "13 ff 90 24"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 351668                 # 0x800442f4 whose it is: ask
+expected = "07 80 05 3c"
+replace = "ff 01 90 30"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 351672                 # 0x800442f8 whose it is: ask
+expected = "15 cb a5 24"
+replace = "f6 00 24 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 351676                 # 0x800442fc whose it is: ask
+expected = "f6 00 23 92"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 351680                 # 0x80044300 whose it is: ask
+expected = "00 00 a2 90"
+replace = "97 0b 01 0c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 351684                 # 0x80044304 whose it is: ask
+expected = "07 80 15 3c"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 351688                 # 0x80044308 whose it is: ask
+expected = "50 ce b5 26"
+replace = "21 a8 40 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 351692                 # 0x8004430c whose it is: ask
+expected = "02 00 62 14"
+replace = "21 18 80 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 351696                 # 0x80044310 whose it is: ask
+expected = "ff 01 90 30"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 351700                 # 0x80044314 whose it is: ask
+expected = "13 ff b5 24"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 355488                 # 0x800451e0 whose it is: ask
+expected = "07 80 04 3c"
+replace = "f6 00 24 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 355492                 # 0x800451e4 whose it is: ask
+expected = "15 cb 84 24"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 355496                 # 0x800451e8 whose it is: ask
+expected = "f6 00 23 92"
+replace = "97 0b 01 0c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 355500                 # 0x800451ec whose it is: ask
+expected = "00 00 82 90"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 355504                 # 0x800451f0 whose it is: ask
+expected = "00 00 00 00"
+replace = "21 20 40 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 355508                 # 0x800451f4 whose it is: ask
+expected = "03 00 62 14"
+replace = "21 18 80 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 355512                 # 0x800451f8 whose it is: ask
+expected = "13 ff 84 24"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 355516                 # 0x800451fc whose it is: ask
+expected = "07 80 04 3c"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 355520                 # 0x80045200 whose it is: ask
+expected = "50 ce 84 24"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 383368                 # 0x8004bec8 whose it is: ask
+expected = "07 80 04 3c"
+replace = "f6 00 04 92"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 383372                 # 0x8004becc whose it is: ask
+expected = "15 cb 84 24"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 383376                 # 0x8004bed0 whose it is: ask
+expected = "f6 00 03 92"
+replace = "97 0b 01 0c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 383380                 # 0x8004bed4 whose it is: ask
+expected = "00 00 82 90"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 383384                 # 0x8004bed8 whose it is: ask
+expected = "07 80 12 3c"
+replace = "21 90 40 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 383388                 # 0x8004bedc whose it is: ask
+expected = "50 ce 52 26"
+replace = "21 18 80 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 383392                 # 0x8004bee0 whose it is: ask
+expected = "02 00 62 14"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 383396                 # 0x8004bee4 whose it is: ask
+expected = "00 00 00 00"
+replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 383400                 # 0x8004bee8 whose it is: ask
+expected = "13 ff 92 24"
+replace = "00 00 00 00"
+
 # skip-credits: after the ending of level 15 (0x8004246C) the menu calls the
 # credits and sets the flag that leaves out the level book.
 [[patch]]
@@ -624,3 +1602,31 @@ target = "disc_user"
 offset = 75764                  # 0x80042534 sw v0,0x80050e30
 expected = "30 0e 22 ac"
 replace = "00 00 00 00"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 561812                 # 0x800777d4 the vertices of a big model: hi
+expected = "03 80 18 3c"
+replace = "6f 80 18 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 561816                 # 0x800777d8 0x806F8000, not 0x80032820
+expected = "20 28 18 37"
+replace = "00 80 18 37"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 563852                 # 0x80077fcc the same, drawn flat
+expected = "03 80 18 3c"
+replace = "6f 80 18 3c"
+
+[[patch]]
+feature = "big-memory"
+target = "disc_user"
+offset = 563856                 # 0x80077fd0 0x806F8000
+expected = "20 28 18 37"
+replace = "00 80 18 37"

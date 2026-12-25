@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -269,6 +270,11 @@ static uint32_t s_dirty_lo, s_dirty_hi; /* pack bytes we changed in RAM */
 
 static void disc_folder(const char* folder) {
     snprintf(s_folder, sizeof s_folder, "%s", folder);
+    {   /* the high-definition textures, if made (tools/hd) */
+        char hd[1100];
+        snprintf(hd, sizeof hd, "%s/HD", folder);
+        psx_mod_set_hd_textures(hd, 1);
+    }
 }
 
 static int read_file(const char* path, char** out, size_t* size) {
@@ -284,6 +290,48 @@ static int read_file(const char* path, char** out, size_t* size) {
     *out = b;
     *size = (size_t)n;
     return 1;
+}
+
+/* How many of the models an own level names are nowhere to be found (the first
+ * in `first`). The game stops for good on a model it does not know, while it
+ * loads the level: a level made with objects of Tiny Toon, copied to a PC where
+ * they were never imported, did just that. Such a level is not in the book. */
+int tj_level_missing(const char* name, char* first, size_t cap) {
+    char path[1200], *text = NULL, m[64];
+    size_t size = 0;
+    int missing = 0;
+    snprintf(path, sizeof path, "%s/RESOURCE/LEVELS/%s/%s.txt", s_folder, name, name);
+    if (!read_file(path, &text, &size)) return 1;
+    for (char* p = text; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL) {
+        if (sscanf(p, " model %63[A-Za-z0-9_-]", m) != 1) continue;
+        for (char* c = m; *c; ++c) *c = (char)toupper((unsigned char)*c);
+        const int tiny = !strncmp(m, "TT_", 3) || !strncmp(m, "RM_TT_", 6);
+        int have = 0;
+        const char* const where[] = {name, ""};
+        for (int i = 0; i < 2 && !have; ++i) {
+            if (i == 0) snprintf(path, sizeof path, "%s/RESOURCE/LEVELS/%s/%s.S3D", s_folder, where[i], m);
+            else snprintf(path, sizeof path, "%s/RESOURCE/GRAPHICS/GAME/%s.S3D", s_folder, m);
+            FILE* f = fopen(path, "rb");
+            if (f) { have = 1; fclose(f); }
+        }
+        if (have && tiny) {                 /* their textures, a file apart */
+            snprintf(path, sizeof path, "%s/RESOURCE/GRAPHICS/GAME/TINYTOON.RAW", s_folder);
+            FILE* f = fopen(path, "rb");
+            if (f) fclose(f); else have = 0;
+        }
+        for (uint32_t i = 0; i < 239u && !have; ++i) {   /* on the disc: the game's list of its files */
+            const uint32_t at = psx_mod_read_word(0x8002A4FCu + 4u * i);
+            char want[80], got[80];
+            snprintf(want, sizeof want, "GRAPHICS\\GAME\\%s.S3D", m);
+            size_t k = 0;
+            for (; k + 1 < sizeof got; ++k) { got[k] = (char)toupper(psx_mod_read_byte(at + (uint32_t)k)); if (!got[k]) break; }
+            got[k] = 0;
+            have = !strcmp(got, want);
+        }
+        if (!have && !missing++ && first) snprintf(first, cap, "%s", m);
+    }
+    free(text);
+    return missing;
 }
 
 /* ---- Own levels -------------------------------------------------------------
@@ -330,6 +378,10 @@ static const char* own_level(uint32_t level) {
         return NULL;
     }
     fclose(f);
+    if (tj_level_missing(name, got, sizeof got)) {
+        fprintf(stdout, "TOMJERRY LEVELS: %s lacks the model %s, the original is played\n", name, got);
+        return NULL;
+    }
     return name;
 }
 
@@ -558,8 +610,227 @@ static uint8_t* level_bytes(uint32_t level, uint32_t* size, char* label, size_t 
 static uint8_t* s_short;
 static uint32_t s_short_len, s_short_level, s_short_wec, s_index_size;
 
+/* ---- Sounds ---------------------------------------------------------------
+ *
+ * A level's sound bank (LEVELn.SGD, its samples LEVELn.SMP) holds only the
+ * sounds of what that level has, and a table of GAME.OVL (pointers at
+ * 0x8006AEF8, 80 bytes a level, the level's at [0x8006B0F8]) turns the game's
+ * 80 sounds into the bank's numbers, 81 for one that is not there: a bomb in
+ * level 2 goes off in silence. Own levels, random weapons and edited levels
+ * put anything anywhere, so the bank loaded is one made of all 16: the
+ * level's own sounds first, the missing ones from the first bank that has
+ * them. Equal samples are kept once. All 80 would take 739 KB, the sound
+ * memory has 516: left out are those of one special level each (5, 10, 14 and
+ * 15: their goals, 46-64 and 79), and what still does not fit.
+ *
+ * SGD: "SFXCSGD", u16 streams, samples, tones, sounds (from +8); samples
+ * {u16, u16 flags, u16 address / 64, u16 size / 16}, the last one the memory
+ * left over (flags 4); tones {u8 sample, 7 bytes}; sounds {u16 number, u16
+ * offset from here}; definitions {u16 size, type, volume, 0, s16 tone[]}: one
+ * tone, four in type 2. */
+#define RES_BANK1   10u               /* AUDIO\GAME\LEVEL1.SGD, .SMP, LEVEL2.SGD ... */
+#define BANKS       16u               /* 1-14, 14's second, 15 */
+#define SOUNDS      80u
+#define NO_SOUND    81u
+#define SOUND_PTRS  0x8006AEF4u       /* + 4 * level */
+#define SOUND_14B   0x8006ADA8u
+#define SOUND_TABLE 0x8006B0F8u
+#define SPU_UNITS   8192u             /* of 64 bytes */
+
+typedef struct { uint8_t* sgd; uint8_t* smp; uint32_t sgd_len, smp_len, sgd_res, smp_res; const uint8_t* table; } Bank;
+static Bank s_bank[BANKS];
+static int s_banks_state;             /* 0 not read, 1 read, -1 unusable */
+static uint8_t s_mix_sgd[8192], *s_mix_smp, s_mix_table[SOUNDS];
+static uint32_t s_mix_sgd_len, s_mix_smp_len, s_mix_bank = BANKS, s_over_res;
+
+static uint32_t rd16(const uint8_t* p) { return p[0] | (uint32_t)p[1] << 8; }
+static void wr16(uint8_t* p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+
+static uint8_t* resource_bytes(uint32_t res, uint32_t* len) {
+    *len = psx_mod_read_word(psx_mod_read_word(RES_INDEX_PTR) + 8u * res + 4u);
+    const uint32_t n = (*len + RES_SECTOR - 1u) / RES_SECTOR;
+    uint8_t* b = n && n < 512u ? (uint8_t*)malloc(n * RES_SECTOR) : NULL;
+    if (b && !psx_mod_read_cd_sectors(s_res_lba + s_entry_off[res], n, b)) { free(b); b = NULL; }
+    return b;
+}
+
+/* no mixed bank: said once, or some weapon is silent and nobody knows why */
+static int mix_not(int line) {
+    static int s_said;
+    if (s_said != line) { s_said = line; fprintf(stdout, "TOMJERRY SOUNDS: the level's own bank only (%d)\n", line); fflush(stdout); }
+    return 0;
+}
+
+static int banks_read(void) {
+    if (s_banks_state) return s_banks_state > 0;
+    s_banks_state = -1;
+    for (uint32_t b = 0; b < BANKS; ++b) {
+        Bank* k = &s_bank[b];
+        k->sgd_res = RES_BANK1 + 2u * b;
+        k->smp_res = k->sgd_res + 1u;
+        uint32_t t = SOUND_14B;
+        if (b != 14u) memcpy(&t, s_ovl + SOUND_PTRS - GAME_OVL_BASE + 4u * (b < 14u ? b + 1u : 15u), 4);
+        if (t < 0x8006A000u || t > SOUND_PTRS - SOUNDS) return mix_not(__LINE__);
+        k->table = s_ovl + (t - GAME_OVL_BASE);
+        k->sgd = resource_bytes(k->sgd_res, &k->sgd_len);
+        k->smp = resource_bytes(k->smp_res, &k->smp_len);
+        if (!k->sgd || !k->smp || k->sgd_len < 16u || memcmp(k->sgd, "SFXCSGD", 7) || rd16(k->sgd + 8)) return mix_not(__LINE__);
+    }
+    s_banks_state = 1;
+    return 1;
+}
+
+/* the definition of a bank's sound, NULL if it has none */
+static const uint8_t* bank_sound(const Bank* k, uint32_t number) {
+    const uint32_t ns = rd16(k->sgd + 10), nt = rd16(k->sgd + 12), ni = rd16(k->sgd + 14);
+    const uint32_t ids = 16u + 8u * (ns + nt);
+    for (uint32_t i = 0; i < ni && ids + 4u * i + 4u <= k->sgd_len; ++i) {
+        if (rd16(k->sgd + ids + 4u * i) != number) continue;
+        const uint32_t at = ids + rd16(k->sgd + ids + 4u * i + 2u);
+        return at + 16u <= k->sgd_len && at + rd16(k->sgd + at) <= k->sgd_len ? k->sgd + at : NULL;
+    }
+    return NULL;
+}
+
+static int mix_make(uint32_t own) {
+    if (s_mix_bank == own) return 1;
+    if (!banks_read()) return mix_not(__LINE__);
+    if (!s_mix_smp) s_mix_smp = (uint8_t*)malloc(SPU_UNITS * 64u);
+    if (!s_mix_smp) return mix_not(__LINE__);
+    s_mix_bank = BANKS;
+    static uint8_t samples[256][8], tones[256][8], defs[SOUNDS][32];
+    static uint8_t have[SOUNDS];
+    uint32_t ns = 0, nt = 0, ni = 0, first = 0, at = 0;
+    for (uint32_t i = 0; i < rd16(s_bank[own].sgd + 10); ++i) {
+        const uint8_t* e = s_bank[own].sgd + 16u + 8u * i;
+        if (!(rd16(e + 2) & 5u) && (!first || rd16(e + 4) < first)) first = rd16(e + 4);
+    }
+    memset(s_mix_table, (int)NO_SOUND, sizeof s_mix_table);
+    memset(have, 0, sizeof have);
+    for (uint32_t turn = 0; turn < 2u * SOUNDS; ++turn) {        /* the level's own, then the others */
+        const uint32_t snd = turn % SOUNDS;
+        const Bank* k = NULL;
+        const uint8_t* d = NULL;
+        if (have[snd] || (turn >= SOUNDS && ((snd >= 46u && snd <= 64u) || snd == 79u))) continue;
+        for (uint32_t b = turn >= SOUNDS; b <= (turn < SOUNDS ? 0u : BANKS) && !d; ++b) {
+            k = &s_bank[b ? b - 1u : own];
+            if (k->table[snd] && k->table[snd] < NO_SOUND) d = bank_sound(k, k->table[snd]);
+        }
+        if (!d) continue;
+        const uint32_t size = rd16(d), kns = rd16(k->sgd + 10), knt = rd16(k->sgd + 12);
+        if (size > sizeof defs[0]) return mix_not(__LINE__);
+        uint8_t* out = defs[snd];
+        const uint32_t ns_was = ns, nt_was = nt, at_was = at;
+        int fits = 1;
+        memcpy(out, d, size);
+        for (uint32_t j = 0; fits && j < (rd16(d + 2) == 2u ? 4u : 1u); ++j) {
+            const uint32_t t = rd16(d + 8u + 2u * j);
+            if (t >= knt) continue;                      /* -1: none */
+            uint8_t tone[8];
+            memcpy(tone, k->sgd + 16u + 8u * (kns + t), 8);
+            if (tone[0] >= kns) return mix_not(__LINE__);
+            const uint8_t* e = k->sgd + 16u + 8u * tone[0];
+            uint32_t base = 0;
+            for (uint32_t i = 0; i < kns; ++i) {
+                const uint8_t* q = k->sgd + 16u + 8u * i;
+                if (!(rd16(q + 2) & 5u) && (!base || rd16(q + 4) < base)) base = rd16(q + 4);
+            }
+            const uint32_t from = (rd16(e + 4) - base) * 64u, len = rd16(e + 6) * 16u;
+            if ((rd16(e + 2) & 5u) || from + len > k->smp_len) return mix_not(__LINE__);
+            uint32_t m = 0;
+            while (m < ns && (rd16(samples[m] + 6) * 16u != len ||
+                              memcmp(s_mix_smp + (rd16(samples[m] + 4) - first) * 64u, k->smp + from, len))) ++m;
+            if (m == ns) {
+                const uint32_t units = (len + 63u) / 64u;
+                if (ns >= 250u || first + at + units > SPU_UNITS) { fits = 0; break; }
+                wr16(samples[m], m + 1u);
+                wr16(samples[m] + 2, rd16(e + 2));
+                wr16(samples[m] + 4, first + at);
+                wr16(samples[m] + 6, len / 16u);
+                memset(s_mix_smp + at * 64u, 0, units * 64u);
+                memcpy(s_mix_smp + at * 64u, k->smp + from, len);
+                at += units;
+                ++ns;
+            }
+            tone[0] = (uint8_t)m;
+            uint32_t n = 0;
+            while (n < nt && memcmp(tones[n], tone, 8)) ++n;
+            if (n == nt) { if (nt == 256u) return mix_not(__LINE__); memcpy(tones[nt++], tone, 8); }
+            wr16(out + 8u + 2u * j, n);
+        }
+        if (!fits) { ns = ns_was; nt = nt_was; at = at_was; continue; }
+        have[snd] = 1;
+        ++ni;
+        s_mix_table[snd] = (uint8_t)(snd + 1u);
+    }
+    /* what is left of the sound memory */
+    memset(samples[ns], 0, 8);
+    wr16(samples[ns] + 2, 4);
+    wr16(samples[ns] + 4, first + at);
+    wr16(samples[ns] + 6, SPU_UNITS - first - at);
+    ++ns;
+    uint8_t* o = s_mix_sgd;
+    memset(o, 0, sizeof s_mix_sgd);
+    memcpy(o, s_bank[own].sgd, 10);
+    wr16(o + 10, ns); wr16(o + 12, nt); wr16(o + 14, ni);
+    memcpy(o + 16, samples, 8u * ns);
+    memcpy(o + 16u + 8u * ns, tones, 8u * nt);
+    const uint32_t idx = 16u + 8u * (ns + nt);
+    uint32_t end = idx + 4u * ni;
+    for (uint32_t i = 0, snd = 0; snd < SOUNDS; ++snd) {
+        if (!have[snd]) continue;
+        const uint32_t size = rd16(defs[snd]);
+        if (end + size > sizeof s_mix_sgd) return mix_not(__LINE__);
+        wr16(o + idx + 4u * i, snd + 1u);
+        wr16(o + idx + 4u * i + 2u, end - idx);
+        memcpy(o + end, defs[snd], size);
+        end += size;
+        ++i;
+    }
+    s_mix_sgd_len = (end + 63u) & ~63u;
+    s_mix_smp_len = at * 64u;
+    s_mix_bank = own;
+    fprintf(stdout, "TOMJERRY SOUNDS: %u sounds, %u samples, %u bytes\n", ni, ns - 1u, s_mix_smp_len);
+    fflush(stdout);
+    return 1;
+}
+
+/* the game loads a level's bank: ours instead (the sectors come from
+ * sounds_overlay), with the sizes in the game's index and the level's table */
+static void sounds_load(uint32_t res) {
+    s_over_res = 0;
+    if (res < RES_BANK1 || res >= RES_BANK1 + 2u * BANKS || !s_levels_on || !s_loading_on || !s_folder[0] ||
+        !s_res_lba || !tj_big_memory() || !load_originals())
+        return;
+    const uint32_t own = (res - RES_BANK1) / 2u;
+    if (!mix_make(own)) return;
+    const uint32_t index = psx_mod_read_word(RES_INDEX_PTR), table = psx_mod_read_word(SOUND_TABLE);
+    if (!((res - RES_BANK1) & 1u)) {
+        if (table < 0x8006A000u || table > SOUND_PTRS - SOUNDS) return;
+        for (uint32_t i = 0; i < SOUNDS; ++i) psx_mod_write_byte(table + i, s_mix_table[i]);
+        psx_mod_write_word(index + 8u * s_bank[own].sgd_res + 4u, s_mix_sgd_len);
+        psx_mod_write_word(index + 8u * s_bank[own].smp_res + 4u, s_mix_smp_len);
+    }
+    s_over_res = res;
+}
+
+static void sounds_overlay(uint32_t lba, uint32_t n, uint8_t* buf) {
+    if (!s_over_res) return;
+    const uint32_t first = s_res_lba + s_entry_off[s_over_res];
+    const int smp = (int)((s_over_res - RES_BANK1) & 1u);
+    const uint8_t* from = smp ? s_mix_smp : s_mix_sgd;
+    const uint32_t len = smp ? s_mix_smp_len : s_mix_sgd_len;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (lba + i < first || (lba + i - first) * RES_SECTOR >= len) continue;
+        const uint32_t at = (lba + i - first) * RES_SECTOR, m = len - at < RES_SECTOR ? len - at : RES_SECTOR;
+        memcpy(buf + i * RES_SECTOR, from + at, m);
+        memset(buf + i * RES_SECTOR + m, 0, RES_SECTOR - m);
+    }
+}
+
 static int resload_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
+    sounds_load(cpu->gpr[4] & 0xFFFFu);
     if ((cpu->gpr[4] & 0xFFFFu) != RES_PACK) return 0;
     free(s_short);
     s_short = NULL;
@@ -998,7 +1269,7 @@ static int read_filter(struct CPUState* cpu, uint32_t address) {
         s_buf_cap = bytes;
     }
     if (!psx_mod_read_cd_sectors(s_pos, n, s_buf) ||
-        (short_pack_overlay(s_pos, n, s_buf), 0) ||
+        (short_pack_overlay(s_pos, n, s_buf), sounds_overlay(s_pos, n, s_buf), 0) ||
         !psx_mod_dma_write_ram(buf, s_buf, bytes, (int)s_pos)) {
         fprintf(stdout, "TOMJERRY LOADING: read of %u sectors at LBA %u left to the drive\n",
                 n, s_pos);

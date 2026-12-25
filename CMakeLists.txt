@@ -43,7 +43,7 @@ psxrecomp_add_game_runtime(psx-runtime
     ENABLE_SETUP_WIZARD
     WINDOW_TITLE "TomJerry Recompiled"
     DEFAULT_GAME_CONFIG_PATH "game.toml"
-    MAX_PLAYERS 2
+    MAX_PLAYERS 4
     LAUNCHER_BOXART "${CMAKE_CURRENT_SOURCE_DIR}/launcher_assets/img/boxart.tga"
     APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/psxrecomp.ico"
     GEN_MARKER "generated/SLES_031.81_dispatch.c"
@@ -76,9 +76,17 @@ target_sources(psx-runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_disc_files.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_levels.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_unlock.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_settings.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_native.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_pad.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_book.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_cast.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_four.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_over.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_buttons.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_kennel.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_emote.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_outside.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_memory.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_60fps.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_online.c")

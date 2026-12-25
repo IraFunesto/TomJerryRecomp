@@ -89,6 +89,7 @@
 #define PIC_Y1 186
 
 const char* tj_data_folder(void);   /* tomjerry_disc_files.c */
+int tj_level_missing(const char* name, char* first, size_t cap);
 
 typedef struct { char name[64], title[80]; int like, order; } Own;
 static Own s_own[MAX_OWN], s_swap[PAGES];   /* after the 15; instead of one of them */
@@ -173,8 +174,14 @@ static int playable(const char* name) {
     char file[80];
     snprintf(file, sizeof file, "%s.txt", name);
     FILE* f = level_file(name, file);
-    if (f) fclose(f);
-    return f != NULL;
+    if (!f) return 0;
+    fclose(f);
+    char first[64];
+    const int missing = tj_level_missing(name, first, sizeof first);
+    if (missing)                            /* the game would stop while loading it */
+        fprintf(stdout, "TOMJERRY BOOK: %s is left out, %d model(s) missing (%s%s)\n", name, missing, first,
+                strncmp(first, "TT_", 3) ? "" : ": the objects of Tiny Toon, imported with tjedit");
+    return !missing;
 }
 
 static void read_pages(void) {
@@ -488,6 +495,20 @@ static int book_pad(struct CPUState* cpu, uint32_t address) {
     return 0;
 }
 
+/* the page's name is being written: also how to get to the other levels, between
+ * the page's own SELECT and BACK */
+#define FN_TEXT       0x8004776Cu
+#define NAME_RETURN   0x8004A96Cu
+static int book_text(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    static int s_hint;               /* our own line comes through here too */
+    if (s_hint || !s_active || !s_nown || cpu->gpr[31] != NAME_RETURN) return 0;
+    tj_busy(&s_hint, 1, 0);
+    const int ok = tj_book_hint(cpu, s_base + get16(V_PAGE) > s_top, 280, 41);
+    s_hint = 0;
+    return !ok;
+}
+
 static int book_end(struct CPUState* cpu, uint32_t address) {
     (void)address;
     const uint32_t ra = cpu->gpr[31];
@@ -541,4 +562,5 @@ PSX_MOD_CONSTRUCTOR(psx_register_tomjerry_book_plugin) {
     (void)psx_mod_register_function_filter_plugin("tomjerry.book", FN_BOOK_INIT, book_init);
     (void)psx_mod_register_function_filter_plugin("tomjerry.book", FN_BOOK_PAD, book_pad);
     (void)psx_mod_register_function_filter_plugin("tomjerry.book", FN_BOOK_END, book_end);
+    (void)psx_mod_register_function_filter_plugin("tomjerry.book", FN_TEXT, book_text);
 }

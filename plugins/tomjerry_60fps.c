@@ -24,6 +24,7 @@
 #include "cpu_state.h"
 #include "mod_plugins.h"
 #include "tomjerry_state.h"
+extern int g_psx_mod_lockstep;   /* online: the PCs must decide alike */
 
 extern uint8_t* memory_get_ram_ptr(void);
 
@@ -47,7 +48,6 @@ extern uint8_t* memory_get_ram_ptr(void);
 #define FRAME_BUF  0x8006B700u
 #define VIEWS      0x8006CA20u
 #define CAMERAS    0x8006C780u
-#define ROOMS      0x8006D588u    /* 3 x 832 bytes */
 
 int g_tj_half;
 static int s_on, s_log;
@@ -87,6 +87,57 @@ void tj_state_more_load(const uint8_t* in) {
     for (int i = 0; i < s_nmore; ++i) { memcpy(s_more[i].p, in, s_more[i].size); in += s_more[i].size; }
 }
 
+/* (see tomjerry_state.h) A mark left behind made the next match step wrong: with
+ * g_tj_pass still 1 the first picture kept nothing, and what was put back at its
+ * end was the memory of the step before, over a heap that had gone on. */
+static struct { int *mark, rest; } s_busy[32];
+static int s_nbusy;
+void tj_busy(int* mark, int value, int rest) {
+    int i = 0;
+    while (i < s_nbusy && s_busy[i].mark != mark) ++i;
+    if (i == s_nbusy) {
+        if (i == 32) { *mark = value; return; }
+        s_busy[i].mark = mark;
+        s_busy[s_nbusy++].rest = rest;
+    }
+    *mark = value;
+}
+int tj_busy_any(void) {
+    for (int i = 0; i < s_nbusy; ++i) if (*s_busy[i].mark != s_busy[i].rest) return 1;
+    return 0;
+}
+static int s_old;                    /* test (TJ_ONLINE_REDO=2): as before the marks were put back */
+int tj_busy_none(void) {
+    int n = 0;
+    if (s_old) return tj_busy_any();
+    for (int i = 0; i < s_nbusy; ++i) { n += *s_busy[i].mark != s_busy[i].rest; *s_busy[i].mark = s_busy[i].rest; }
+    return n;
+}
+
+/* this PC's own (the widescreen's HUD tags; the other PC may not even use
+ * widescreen): put back by a rollback, never sent */
+static struct { void* p; uint32_t size; } s_local[16];
+static int s_nlocal;
+static void (*s_local_before)(void), (*s_local_after)(void);
+void tj_state_add_local(void* p, uint32_t size, void (*before)(void), void (*after)(void)) {
+    if (s_nlocal < 16) { s_local[s_nlocal].p = p; s_local[s_nlocal++].size = size; }
+    if (before) s_local_before = before;
+    if (after) s_local_after = after;
+}
+uint32_t tj_state_local_size(void) {
+    uint32_t n = 0;
+    for (int i = 0; i < s_nlocal; ++i) n += s_local[i].size;
+    return n;
+}
+void tj_state_local_save(uint8_t* out) {
+    for (int i = 0; i < s_nlocal; ++i) { memcpy(out, s_local[i].p, s_local[i].size); out += s_local[i].size; }
+}
+void tj_state_local_load(const uint8_t* in) {
+    if (s_local_before) s_local_before();
+    for (int i = 0; i < s_nlocal; ++i) { memcpy(s_local[i].p, in, s_local[i].size); in += s_local[i].size; }
+    if (s_local_after) s_local_after();
+}
+
 /* ---- what moved ------------------------------------------------------------ */
 #define MAX_OBJ 512
 typedef struct {
@@ -104,10 +155,10 @@ static struct {
     uint32_t last;                 /* the VBlank the last pass started at */
     int n;
     Was o[MAX_OBJ];
-    int16_t cam[2][3];
-    int8_t cam_room[2];
-    int cam_ok[2];
-    float h[2];
+    int16_t cam[4][3];
+    int8_t cam_room[4];
+    int cam_ok[4];
+    float h[4];
 } s_st;
 static int s_patched;
 static uint32_t s_drawing;         /* the object whose matrix was set last */
@@ -131,16 +182,16 @@ static void note(uint32_t o, int room) {
 
 /* every character and object of the loaded rooms */
 static void each_object(void (*fn)(uint32_t o, int room)) {
-    for (uint32_t v = 0; v < 2; ++v) {
-        const uint32_t a = psx_mod_read_word(VIEWS + 4u * v);
+    for (int v = 0; v < tj_players(); ++v) {
+        const uint32_t a = tj_actor(v);
         if (ram_ptr(a)) fn(a, (int8_t)psx_mod_read_byte(a + 692u));
     }
-    for (uint32_t v = 0; v < 2; ++v) {
-        const uint32_t a = psx_mod_read_word(VIEWS + 4u * v), held = ram_ptr(a) ? psx_mod_read_word(a + 368u) : 0;
+    for (int v = 0; v < tj_players(); ++v) {
+        const uint32_t a = tj_actor(v), held = ram_ptr(a) ? psx_mod_read_word(a + 368u) : 0;
         if (held) fn(held, (int8_t)psx_mod_read_byte(a + 692u));
     }
-    for (uint32_t k = 0; k < 3; ++k) {
-        const uint32_t r = ROOMS + 832u * k;
+    uint32_t r;
+    for (int k = 0; (r = tj_room_slot(k)) != 0; ++k) {
         if (psx_mod_read_byte(r + 830u) != 0) continue;
         /* its lists: what is drawn, what moves, what can be taken */
         static const uint32_t head[3] = {776u, 800u, 816u}, next[3] = {180u, 204u, 212u};
@@ -193,7 +244,7 @@ static void measure(void) {
         const uint32_t o = w->obj;
         w->moved = 0;
         if (!is_live(o) || psx_mod_read_byte(o + 237u) != w->kind) continue;
-        if (i < 2 && (int8_t)psx_mod_read_byte(o + 692u) != w->room) continue;
+        if (i < tj_players() && (int8_t)psx_mod_read_byte(o + 692u) != w->room) continue;
         for (uint32_t k = 0; k < 3; ++k) { w->npos[k] = rs(o + 2u * k); w->nang[k] = rs(o + 24u + 2u * k); }
         w->nanim = psx_mod_read_byte(o + 253u);
         if (psx_mod_read_word(o + 176u) != w->model) w->anim = w->nanim;
@@ -233,9 +284,10 @@ int tj_half_pose(uint32_t model, int frame) {
 #define OBJ_BYTES 512u
 static const struct { uint32_t lo, hi; } k_span[] = {
     {0x65000u, 0x6B600u}, {0x6B860u, 0x7C760u},
+    {0x6F0000u, 0x6F3000u},            /* 8 MB: the rooms, players 3 and 4 (tomjerry_four.c) */
 };
 #define NSPAN (sizeof k_span / sizeof *k_span)
-static uint8_t s_keep[0x17800 + MAX_OBJ * OBJ_BYTES];
+static uint8_t s_keep[0x1A800 + MAX_OBJ * OBJ_BYTES];
 static uint8_t s_host[1u << 19];    /* the plugins' state (tj_state_*) */
 static int s_check, s_kept;         /* kept: between the first pass's step and its end */
 static uint8_t *s_all, *s_hits;
@@ -249,7 +301,7 @@ static void spans(int back) {
     }
     for (int i = 0; i < s_st.n; ++i) {
         const uint32_t at = s_st.o[i].obj & 0x7FFFFFu;
-        if (at < 0x80000u) continue;                       /* (the two characters are in the data) */
+        if (at < 0x80000u || (at >= 0x6F0000u && at < 0x700000u)) continue;   /* (the characters are in the data) */
         /* the heap's word before a block: its size, with the top bit set. Never
          * past it: the next block may be an ordering table in use */
         const uint32_t head = *(const uint32_t*)(ram + at - 4u);
@@ -291,8 +343,12 @@ static void heap_back(void) {
     s_heap.n = 0;
 }
 
+static void lists_check(const char* when);
+static void shade_all(void);
 static void keep_all(void) {
     if (tj_state_size() > sizeof s_host) { fprintf(stderr, "TOMJERRY 60FPS: state too big\n"); abort(); }
+    lists_check("after the step");
+    shade_all();
     heap_keep();
     spans(0);
     tj_state_save(s_host);
@@ -345,7 +401,77 @@ static void list_packets(void) {
     }
 }
 
+/* test: what the first picture changes in the objects' links and calls */
+static struct { uint32_t n, o[1024]; uint8_t known[1024], b[1024][192]; } *s_shade;
+static void shade_add(uint32_t o, int room) {
+    (void)room;
+    if (s_shade->n >= 1024 || (o & 0xFFFFFFu) < 0x80000u || (o & 0xFFFFFFu) >= 0x6F0000u) return;
+    for (uint32_t i = 0; i < s_shade->n; ++i) if (s_shade->o[i] == o) return;
+    s_shade->o[s_shade->n] = o;
+    s_shade->known[s_shade->n] = 0;
+    for (int i = 0; i < s_st.n; ++i) if (s_st.o[i].obj == o) s_shade->known[s_shade->n] = 1;
+    memcpy(s_shade->b[s_shade->n++], memory_get_ram_ptr() + (o & 0x7FFFFFu), 192);
+}
+static void shade_all(void) {
+    if (!getenv("TJ_LISTS")) return;
+    if (!s_shade) s_shade = calloc(1, sizeof *s_shade);
+    s_shade->n = 0;
+    each_object(shade_add);
+}
+static void shade_check(void) {
+    static int said[2][48];
+    if (!s_shade) return;
+    for (uint32_t i = 0; i < s_shade->n; ++i)
+        for (uint32_t k = 0; k < 192; k += 4)
+            if (memcmp(s_shade->b[i] + k, memory_get_ram_ptr() + (s_shade->o[i] & 0x7FFFFFu) + k, 4) && !said[s_shade->known[i]][k / 4]++) {
+                uint32_t w; memcpy(&w, s_shade->b[i] + k, 4);
+                printf("TJ SHADE step %u: %s object %08X +%u was %08X, left %08X\n", psx_mod_read_word(STEPS), s_shade->known[i] ? "kept" : "NEW", s_shade->o[i], k, w, psx_mod_read_word(s_shade->o[i] + k)); fflush(stdout);
+            }
+}
+
+/* test (TJ_LISTS=1): every object in the rooms' lists must be a block of the
+ * heap in use; says the first place where one is not, and the biggest counts */
+static int s_lists;
+static void lists_check(const char* when) {
+    static int bad, most_all, most_one, most_new;
+    if (!s_lists) return;
+    const uint32_t* ram = (const uint32_t*)memory_get_ram_ptr();
+    uint32_t r;
+    int all = 0, one_ = 0, fresh = 0;
+    for (int k = 0; (r = tj_room_slot(k)) != 0; ++k) {
+        if (psx_mod_read_byte(r + 830u) != 0) continue;
+        static const uint32_t head[3] = {776u, 800u, 816u}, next[3] = {180u, 204u, 212u};
+        for (int l = 0; l < 3; ++l) {
+            int n = 0;
+            uint32_t from = r;
+            for (uint32_t o = psx_mod_read_word(r + head[l]); o; from = o, o = psx_mod_read_word(o + next[l])) {
+                const uint32_t at = o & 0xFFFFFFu;
+                if ((at >= 0x65000u && at < 0x7C760u) || (at >= 0x6F0000u && at < 0x700000u)) { if (++n > 3000) break; continue; }   /* the characters */
+                const uint32_t w = ram_ptr(o) && (o & 0xFFFFFFu) < 0x800000u ? ram[((o & 0xFFFFFFu) >> 2) - 1u] : 0;
+                if (!(w >> 31) || (w & 0x7FFFFFFFu) < 192u || ++n > 3000) {
+                    if (bad++ < 12) { printf("TJ LISTS BAD %s step %u room %d list %d no %d: %08X (before it %08X), head %08X\n", when, psx_mod_read_word(STEPS), (int8_t)psx_mod_read_byte(r + 831u), l, n, o, from, w); fflush(stdout); }
+                    break;
+                }
+                if (l == 0) {
+                    int known = 0;
+                    for (int i = 0; i < s_st.n && !known; ++i) known = s_st.o[i].obj == o;
+                    fresh += !known;
+                }
+            }
+            all += n;
+            if (n > one_) one_ = n;
+        }
+    }
+    if (all > most_all || one_ > most_one || fresh > most_new) {
+        if (all > most_all) most_all = all;
+        if (one_ > most_one) most_one = one_;
+        if (fresh > most_new) most_new = fresh;
+        printf("TJ LISTS most: %d in all, %d in one list, %d new in a step (%s), noted %d\n", most_all, most_one, most_new, when, s_st.n); fflush(stdout);
+    }
+}
+
 static void put_back(void) {
+    if (!s_kept && !s_old) return;  /* nothing of this step is kept: never put back an older one */
     s_kept = 0;
     list_packets();
     heap_back();        /* first: spans() reads the blocks' sizes */
@@ -355,6 +481,8 @@ static void put_back(void) {
         memcpy(memory_get_ram_ptr() + k[0], k + 1, 4u * ((k[1] >> 24) + 1u));
     }
     tj_state_load(s_host);
+    shade_check();
+    lists_check("after the first picture");
     if (s_check) check();
 }
 
@@ -373,11 +501,14 @@ static int pads_filter(struct CPUState* cpu, uint32_t address) {
         s_st.last = now;
         return 1;
     }
+    lists_check(g_tj_half == 2 ? "after the second picture" : "after a single picture");
     g_tj_half = 0;
-    if (now - s_st.last > 8u || !s_st.live) { s_st.live = 1; s_st.due = now; s_st.n = 0; s_st.cam_ok[0] = s_st.cam_ok[1] = 0; }
+    if (now - s_st.last > 8u || !s_st.live) { s_st.live = 1; s_st.due = now; s_st.n = 0; memset(s_st.cam_ok, 0, sizeof s_st.cam_ok); }
     s_st.last = now;
     /* a step is due every second VBlank; late: this one gets one picture */
-    const int late = (int32_t)(now - s_st.due) > 1;
+    /* online never: the emulated GPU's time depends on each PC's view (the
+     * width drawn), so lateness would differ and so would the games */
+    const int late = !g_psx_mod_lockstep && (int32_t)(now - s_st.due) > 1;
     s_st.due += 2u;
     if ((int32_t)(now - s_st.due) > 6) s_st.due = now;
     if (wanted()) {
@@ -400,7 +531,7 @@ static int logic_filter(struct CPUState* cpu, uint32_t address) {
 
 static int view_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
-    if (g_tj_half == 1 && (cpu->gpr[4] & 0xFFFFu) == 0) keep_all();
+    if (g_tj_half == 1 && !g_tj_pass && (cpu->gpr[4] & 0xFFFFu) == 0) keep_all();
     return 0;
 }
 
@@ -413,9 +544,9 @@ static int cam_step_filter(struct CPUState* cpu, uint32_t address) {
 static int cam_set_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     if (!s_on || (cpu->gpr[31] & 0x1FFFFFFFu) != (RA_CAM_STEP & 0x1FFFFFFFu)) return 0;
-    const int v = (int16_t)(cpu->gpr[4] & 0xFFFFu);
-    if (v < 0 || v > 1) return 0;
-    const uint32_t cam = CAMERAS + 32u * (uint32_t)v + 8u, who = psx_mod_read_word(VIEWS + 4u * (uint32_t)v);
+    const int idx = (int16_t)(cpu->gpr[4] & 0xFFFFu), v = idx + 2 * g_tj_pass;
+    if (idx < 0 || idx > 1) return 0;
+    const uint32_t cam = CAMERAS + 32u * (uint32_t)idx + 8u, who = psx_mod_read_word(VIEWS + 4u * (uint32_t)idx);
     const int8_t room = (int8_t)psx_mod_read_byte(who + 692u);
     if (g_tj_half == 1) {
         if (v == 0) { measure(); tj_native_heights_mid(s_st.h); }
@@ -481,6 +612,8 @@ static void activate(void) {
     s_on = 1;
     const char* d = getenv("TJ60_LOG");
     s_log = d && *d ? atoi(d) : 0;
+    s_lists = getenv("TJ_LISTS") != NULL;
+    s_old = (d = getenv("TJ_ONLINE_REDO")) != NULL && *d == '2';
     d = getenv("TJ60_CHECK");
     s_check = d && *d ? atoi(d) : 0;
     if (s_check) { s_all = malloc(0x800000u); s_hits = calloc(0x200000u, 1); }

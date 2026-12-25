@@ -11,12 +11,18 @@
  * Here the emulated machine gets 8 MB of RAM, as the PS1 development kits
  * had (the framework's expanded map). The upper 6 MB:
  *
- *   0x80200000-0x80700000  the game's heap (5 MB)
+ *   0x80200000-0x806D0000  the game's heap (4.8 MB)
  *   0x80700000             the per-object model slot table, 4096 objects
  *   0x80708000             catalogue entries of models the game lacks
  *   0x80709000-0x807C0000  their model data
  *   0x807C0000-0x80800000  draw packets of the rooms seen through doorways
  *                          (tomjerry_native.c), a half for each frame buffer
+ *
+ *   0x806F8000-0x80700000  the vertices of the model being drawn, 4 + 2 bytes
+ *                          each: the game's own room for them (0x80032820)
+ *                          ends at 450, a big room of one's own has 600
+ *                          (manifest patches, read only by the game's own
+ *                          drawing: native renderer off)
  *
  * The stack and the program stay where they were; the old heap area is
  * simply left unused. Addresses up to 0x80800000 still fit the 24 bits of
@@ -55,12 +61,12 @@
 #define HEAP_BASE    0x8002A8D4u
 #define HEAP_SIZE    0x8002A8D8u
 #define BIG_BASE     0x80200000u
-#define BIG_END      0x80700000u
+#define BIG_END      0x806D0000u     /* after it 128 KB of the costumes (tomjerry_cast.c), 64 of tomjerry_four.c */
 #define SLOT_TABLE   0x80700000u
 #define SLOTS        4096
 #define CUSTOM_ENTRY 0x80708000u
 #define CUSTOM_DATA  0x80709000u
-#define CUSTOM_END   0x807C0000u
+#define CUSTOM_END   0x807B8000u     /* then 32 KB of the kennel's (tomjerry_kennel.c) */
 #define CUSTOM_MAX   256
 #define CUSTOM_INDEX 0x7000u
 #define CUSTOM_CLASS 146
@@ -137,6 +143,56 @@ static void load_bank(void) {
     fprintf(stdout, "TOMJERRY MODELS: second texture memory %s\n", ok ? "loaded" : "not valid");
 }
 
+/* The game's drawing routines (0x800776E0, 0x80077ED8) take a model's vertices
+ * three at a time and stop when the count left is exactly 0: with a number of
+ * them that is not a multiple of 3 (all of the disc's are) they never stop and
+ * write over the memory, while the level loads. The native renderer replaces
+ * them, so this only showed with it off. The last vertex is repeated. */
+static uint8_t* whole_threes(uint8_t* b, long* n) {
+    uint32_t off[7];
+    if (*n < 40) return b;
+    memcpy(off, b + 4, sizeof off);
+    const uint32_t v = off[0];
+    if (v < 32u || v + 8u > (uint32_t)*n || memcmp(b + v, "VERT", 4)) return b;
+    uint16_t count;
+    memcpy(&count, b + v + 4, 2);
+    const uint32_t more = (3u - count % 3u) % 3u, end = v + 8u + 8u * count;
+    if (!more || !count || end > (uint32_t)*n) return b;
+    uint8_t* w = (uint8_t*)malloc((size_t)*n + 8u * more + 4u);
+    if (!w) return b;
+    memcpy(w, b, end);
+    for (uint32_t i = 0; i < more; ++i) memcpy(w + end + 8u * i, b + end - 8u, 8);
+    memcpy(w + end + 8u * more, b + end, (size_t)*n - end);
+    for (int i = 1; i < 7; ++i) if (off[i] >= end) off[i] += 8u * more;
+    memcpy(w + 4, off, sizeof off);
+    count = (uint16_t)(count + more);
+    memcpy(w + v + 4, &count, 2);
+    *n += (long)(8u * more);
+    free(b);
+    return w;
+}
+
+/* A polygon's drawing command is the high byte of its texture page. A triangle
+ * marked as a four-sided one (or the reverse) sends a packet of the wrong
+ * length: the video chip then takes coordinates for commands and the game
+ * stops. The native renderer counts the corners itself. */
+static void right_commands(uint8_t* b, long n) {
+    uint32_t off[7];
+    if (n < 40) return;
+    memcpy(off, b + 4, sizeof off);
+    for (int k = 1; k < 7; ++k) {
+        if (off[k] < 32u || off[k] + 8u > (uint32_t)n) continue;
+        const uint8_t* tag = b + off[k];
+        const int tri = !memcmp(tag, "FT3", 3) || !memcmp(tag, "GT3", 3);
+        if (!tri && memcmp(tag, "FT4", 3) && memcmp(tag, "GT4", 3)) continue;
+        const uint32_t size = tri ? 16u : 20u;
+        uint16_t count;
+        memcpy(&count, tag + 4, 2);
+        for (uint32_t i = 0, p = off[k] + 8u; i < count && p + size <= (uint32_t)n; ++i, p += size)
+            b[p + 15u] = (uint8_t)(tri ? b[p + 15u] & ~8u : b[p + 15u] | 8u);
+    }
+}
+
 static int load_custom(const char* name) {
     if (s_ncustom == CUSTOM_MAX || !tj_data_folder()[0]) return -1;
     char path[1200];
@@ -151,11 +207,15 @@ static int load_custom(const char* name) {
     }
     if (!f) return -1;
     fseek(f, 0, SEEK_END);
-    const long n = ftell(f);
+    long n = ftell(f);
     fseek(f, 0, SEEK_SET);
     uint8_t* b = n > 0 ? (uint8_t*)malloc((size_t)n + 4) : NULL;
     const int ok = b && fread(b, 1, (size_t)n, f) == (size_t)n;
     fclose(f);
+    if (ok) {
+        b = whole_threes(b, &n);
+        right_commands(b, n);
+    }
     if (!ok || s_custom_top + (uint32_t)n > CUSTOM_END) {
         free(b);
         fprintf(stdout, "TOMJERRY MODELS: %s does not fit (%ld bytes)\n", name, n);
@@ -239,7 +299,9 @@ static int heap_filter(struct CPUState* cpu, uint32_t address) {
 
 extern int tj_level_slots; /* tomjerry_levels.c */
 
+void tj_four_activate(void);        /* tomjerry_four.c, on the same id */
 static void big_memory_activate(void) {
+    tj_four_activate();
     s_big = psx_mod_set_main_ram_8mb(1);
     if (s_big) tj_level_slots = SLOTS;
     tj_state_add_more(&s_ncustom, sizeof s_ncustom);

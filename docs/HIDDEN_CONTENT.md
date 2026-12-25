@@ -94,6 +94,16 @@ the menus, the demo and the level book (PNG via
 the levels use) and `HEARTH.S3D` are not placed by any level and not in the
 model packs.
 
+## Items: none unused
+
+Every weapon and power-up in the item pack (`CONGAME.BIN`) is reachable in some
+level: the level tables list the weapons, the five power-ups (dog bell, steak,
+invisible ink, speed, strength) appear from level 6 on, and what no table lists is
+what others turn into (a bag of marbles thrown down, spilt oil, sheets of paper) or
+a goal of a special level (the instruments, the presents for Toodles). The numbers
+missing from the tables are these. The pack also holds four flat pieces (two
+strips, two squares) that no table points at.
+
 ## Other unused files
 
 - `DEMOLOOP\DEMO1.TXT`: despite the name, a binary pad recording for the demo.

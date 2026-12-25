@@ -24,10 +24,10 @@
 #include "cpu_state.h"
 #include "mod_plugins.h"
 #include "tomjerry_state.h"
-extern float g_tj_cam_xs;   /* tomjerry_online.c */
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
+#include <time.h>
 
 /* the runtime's GTE (gte.cpp): the integer results the game keeps */
 extern void gte_execute(struct CPUState* cpu, uint32_t cmd);
@@ -41,6 +41,13 @@ extern void gte_write_ctrl(struct CPUState* cpu, uint8_t reg, uint32_t val);
 #define PRIM_PTR      0x8006B808u   /* next free byte of the primitive buffer */
 #define MAX_VERTS     4096
 #define NEAR_Z        16.0f         /* polygons closer than this are dropped */
+
+/* The columns of the picture the view being drawn can show, in its own
+ * coordinates. Polygons wholly to one side of them are not sent: with four
+ * views in a full room they were more than half of all, each one built,
+ * written, carried by the DMA and read again only to be thrown away. */
+static float s_col_lo = -1e9f, s_col_hi = 1e9f;
+static void view_columns(void) { tj_view_columns(&s_col_lo, &s_col_hi); }
 
 extern int tj_level_slots;   /* tomjerry_levels.c: above 239 the big model table is in use */
 
@@ -114,6 +121,15 @@ static uint32_t bil_col(const uint32_t* col, float s, float t) {
     }
     return out;
 }
+static int off_view(const PSXModNativePoly* p) {
+    int left = 1, right = 1;
+    for (int k = 0; k < p->nverts; ++k) {
+        if (p->v[k].x >= s_col_lo) left = 0;
+        if (p->v[k].x <= s_col_hi) right = 0;
+    }
+    return left | right;
+}
+
 static uint32_t emit_split(uint32_t prim, uint32_t entry, const PSXModNativePoly* tmpl,
                            const int* vi, const uint16_t* uv, const uint32_t* col, int g) {
     const Vtx* c[4] = {&s_v[vi[0]], &s_v[vi[1]], &s_v[vi[2]], &s_v[vi[3]]};
@@ -144,6 +160,7 @@ static uint32_t emit_split(uint32_t prim, uint32_t entry, const PSXModNativePoly
                 o->vf = (uint8_t)((v - (float)(int)v) * 256.0f);
                 o->color = col ? bil_col(col, s, t) : 0x808080u;
             }
+            if (off_view(&p)) continue;
             const uint32_t word = psx_mod_native_poly(&p);
             if (word) psx_mod_write_word(prim + 4u + 4u * cnt++, word);
         }
@@ -186,8 +203,365 @@ static float bend_err(const int* vi, const uint16_t* uv) {
 }
 
 static uint32_t shell_poly(uint32_t prim, uint32_t entry, const PSXModNativePoly* p, const int* vi, const uint16_t* uv, const uint32_t* col);
+static uint32_t backdrop_poly(uint32_t prim, uint32_t entry, const PSXModNativePoly* p, const int* vi, const uint16_t* uv, const uint32_t* col);
+/* the painted scenery out past a side wall (seen through its window): the
+ * room's model x of each vertex, the side walls' x and the plane through the
+ * camera and each wall's front end (see shell_begin) */
+static int16_t s_mx[MAX_VERTS];
+static int s_bd_on[2];
+static float s_bd_x[2], s_bd_pl[2][4];
 static int s_ncuts;   /* doorways of the room whose shell is being drawn */
+/* the hammock (HAMMOCKT, every garden): its cloth's quads drawn as the two
+ * triangles they are on the PS1, not as the grid (emit). Cut into a grid, one
+ * piece's edge left a dark hairline up the cloth where it met the next; the
+ * cloth is plain blue, it has no drawing that could swim */
+static int s_nogrid;
 static void shell_begin(struct CPUState* cpu, uint32_t model);
+
+/* Faces laid on another face. The PS1 sorts whole polygons by mean depth, so
+ * a big face with corners far back loses to whatever lies behind it (the
+ * kitchen cooker's side: half of it goes under the oven's inside). Native
+ * keeps that ordering only where it matters -- a face lying on a parallel
+ * face a few units away (a door on a cupboard, a plate on a shelf), where
+ * per-pixel depth would flicker -- and gives every other face true depth.
+ * Worked out once per model. */
+typedef struct { uint32_t model, sig; int base[4]; uint8_t* layered; uint16_t (*uv)[5]; } Layers;
+static void mirror_fix(Layers* t, uint32_t model, uint32_t vs, int nv, const int* n, const uint32_t* sec_at, int total);
+static void art_patch(Layers* t, int nv, const int* n, const uint32_t* sec_at, int total);
+static Layers s_layers[256];
+static const Layers* s_last_layers;   /* the entry layered_faces last returned */
+static int s_layers_next;
+static const uint8_t* layered_faces(uint32_t model, uint32_t vs, int nv, int* base) {
+    int n[4], total = 0;
+    uint32_t sec_at[4], sig = (uint32_t)nv * 2654435761u ^ psx_mod_read_word(vs + 8u) ^ psx_mod_read_word(vs + 16u) * 40503u;
+    for (int sec = 0; sec < 4; ++sec) {
+        sec_at[sec] = model + psx_mod_read_word(model + 12u + 4u * (uint32_t)sec);
+        n[sec] = (int16_t)psx_mod_read_half(sec_at[sec] + 4u);
+        if (n[sec] < 0 || n[sec] > 4096) return NULL;
+        base[sec] = total;
+        total += n[sec];
+        sig = sig * 31u + (uint32_t)n[sec];
+    }
+    for (int i = 0; i < 256; ++i)
+        if (s_layers[i].model == model && s_layers[i].sig == sig) { memcpy(base, s_layers[i].base, sizeof s_layers[i].base); s_last_layers = &s_layers[i]; return s_layers[i].layered; }
+    Layers* t = &s_layers[s_layers_next];
+    s_layers_next = (s_layers_next + 1) & 255;
+    s_last_layers = t;
+    free(t->layered);
+    free(t->uv);
+    t->layered = NULL;
+    t->uv = NULL;
+    t->model = model;
+    t->sig = sig;
+    memcpy(t->base, base, sizeof t->base);
+    if (!total) return NULL;
+    typedef struct { float n[3], d, lo[3], hi[3], q[4][3]; int nq; } Face;
+    Face* f = (Face*)malloc(sizeof(Face) * (size_t)total);
+    t->layered = (uint8_t*)calloc((size_t)total, 1);
+    if (!f || !t->layered) { free(f); return t->layered; }
+    static const int order[2][4] = {{0, 1, 2, 0}, {0, 1, 3, 2}};   /* a quad's corners go round 0 1 3 2 */
+    for (int sec = 0; sec < 4; ++sec) {
+        const int quad = sec & 1, nvx = quad ? 4 : 3;
+        for (int k0 = 0; k0 < n[sec]; ++k0) {
+            Face* o = &f[base[sec] + k0];
+            const uint32_t e = sec_at[sec] + 8u + (quad ? 20u : 16u) * (uint32_t)k0;
+            float q[4][3];
+            for (int k = 0; k < nvx; ++k) {
+                int vi = psx_mod_read_half(e + 2u * (uint32_t)order[quad][k]) >> 3;
+                if (vi >= nv) vi = 0;
+                for (int a = 0; a < 3; ++a) q[k][a] = (float)(int16_t)psx_mod_read_half(vs + 8u + 8u * (uint32_t)vi + 2u * (uint32_t)a);
+            }
+            float c[3] = {0, 0, 0};                     /* Newell's normal */
+            for (int k = 0; k < nvx; ++k) {
+                const float *a = q[k], *b = q[(k + 1) % nvx];
+                c[0] += (a[1] - b[1]) * (a[2] + b[2]);
+                c[1] += (a[2] - b[2]) * (a[0] + b[0]);
+                c[2] += (a[0] - b[0]) * (a[1] + b[1]);
+            }
+            const float l = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+            o->d = 0;
+            o->nq = nvx;
+            memcpy(o->q, q, sizeof q);
+            for (int a = 0; a < 3; ++a) {
+                o->n[a] = l > 0 ? c[a] / l : 0;
+                o->lo[a] = o->hi[a] = q[0][a];
+                for (int k = 1; k < nvx; ++k) {
+                    if (q[k][a] < o->lo[a]) o->lo[a] = q[k][a];
+                    if (q[k][a] > o->hi[a]) o->hi[a] = q[k][a];
+                }
+            }
+            for (int k = 0; k < nvx; ++k) o->d += (o->n[0] * q[k][0] + o->n[1] * q[k][1] + o->n[2] * q[k][2]) / (float)nvx;
+        }
+    }
+    for (int i = 0; i < total; ++i)
+        for (int j = i + 1; j < total; ++j) {
+            const Face *x = &f[i], *y = &f[j];
+            if (x->n[0] * y->n[0] + x->n[1] * y->n[1] + x->n[2] * y->n[2] < 0.97f) continue;
+            if (fabsf(x->d - y->d) > 5.0f) continue;
+            int apart = 0;
+            for (int a = 0; a < 3 && !apart; ++a) apart = x->lo[a] > y->hi[a] + 1.0f || y->lo[a] > x->hi[a] + 1.0f;
+            /* one on the other, not side by side: the outlines, seen along
+             * the normal, overlap by more than a unit (neighbours sharing an
+             * edge of one flat surface only touch) */
+            int ax = 0;
+            for (int a = 1; a < 3; ++a) if (fabsf(x->n[a]) > fabsf(x->n[ax])) ax = a;
+            const int u = ax == 0 ? 1 : 0, v = ax == 2 ? 1 : 2;
+            for (int side = 0; side < 2 && !apart; ++side) {
+                const Face* e = side ? y : x;
+                for (int k = 0; k < e->nq && !apart; ++k) {
+                    const float* a = e->q[k], *b = e->q[(k + 1) % e->nq];
+                    const float nx = b[v] - a[v], ny = a[u] - b[u], l = sqrtf(nx * nx + ny * ny);
+                    if (l <= 0) continue;
+                    float xl = 1e30f, xh = -1e30f, yl = 1e30f, yh = -1e30f;
+                    for (int m = 0; m < x->nq; ++m) { const float t2 = (x->q[m][u] * nx + x->q[m][v] * ny) / l; if (t2 < xl) xl = t2; if (t2 > xh) xh = t2; }
+                    for (int m = 0; m < y->nq; ++m) { const float t2 = (y->q[m][u] * nx + y->q[m][v] * ny) / l; if (t2 < yl) yl = t2; if (t2 > yh) yh = t2; }
+                    apart = xl >= yh - 1.0f || yl >= xh - 1.0f;
+                }
+            }
+            if (!apart) t->layered[i] = t->layered[j] = 1;
+        }
+    free(f);
+    mirror_fix(t, model, vs, nv, n, sec_at, total);
+    art_patch(t, nv, n, sec_at, total);
+    return t->layered;
+}
+
+/* The kitchen bin's lid: its two halves take two different corners of the
+ * texture, turned a quarter from each other, and the drawing of the handle
+ * does not meet in the middle (a step, on the PS1 too). The left half takes
+ * the right half's texture, mirrored. Found by its shape. */
+static void mirror_fix(Layers* t, uint32_t model, uint32_t vs, int nv, const int* n, const uint32_t* sec_at, int total) {
+    if (nv != 27 || n[0] != 4 || n[1] != 16 || n[2] || n[3]) return;
+    if ((int16_t)psx_mod_read_half(vs + 8u) != 0 || (int16_t)psx_mod_read_half(vs + 10u) != -205) return;
+    int vx[27][3], mir[27];
+    for (int i = 0; i < nv; ++i)
+        for (int a = 0; a < 3; ++a) vx[i][a] = (int16_t)psx_mod_read_half(vs + 8u + 8u * (uint32_t)i + 2u * (uint32_t)a);
+    for (int i = 0; i < nv; ++i) {                  /* the vertex across x = 0 */
+        int best = -1, bd = 1 << 30;
+        for (int j = 0; j < nv; ++j) {
+            const int d = abs(vx[i][0] + vx[j][0]) + abs(vx[i][1] - vx[j][1]) + abs(vx[i][2] - vx[j][2]);
+            if (d < bd) { bd = d; best = j; }
+        }
+        mir[i] = bd <= 3 ? best : -1;
+    }
+    t->uv = (uint16_t(*)[5])calloc((size_t)total, sizeof *t->uv);
+    if (!t->uv) return;
+    int fixed = 0;
+    for (int sec = 0; sec < 2; ++sec) {
+        const int nvx = sec ? 4 : 3;
+        const uint32_t size = sec ? 20u : 16u;
+        for (int f = 0; f < n[sec]; ++f) {
+            const uint32_t e = sec_at[sec] + 8u + size * (uint32_t)f;
+            int vi[4], left = 1;
+            for (int k = 0; k < nvx; ++k) {
+                vi[k] = psx_mod_read_half(e + 2u * (uint32_t)k) >> 3;
+                if (vi[k] >= nv || vx[vi[k]][0] > 0 || vx[vi[k]][1] < -205 || vx[vi[k]][1] > -145 || mir[vi[k]] < 0) left = 0;
+            }
+            int all_mid = 1;
+            for (int k = 0; k < nvx && left; ++k) all_mid &= vx[vi[k]][0] == 0;
+            if (!left || all_mid) continue;
+            for (int g = 0; g < n[sec]; ++g) {         /* the face made of the mirrored corners */
+                const uint32_t e2 = sec_at[sec] + 8u + size * (uint32_t)g;
+                int wi[4], found = 1;
+                for (int k = 0; k < nvx; ++k) wi[k] = psx_mod_read_half(e2 + 2u * (uint32_t)k) >> 3;
+                uint16_t uvs[4];
+                const uint32_t w8 = psx_mod_read_word(e2 + 8u), w12 = psx_mod_read_word(e2 + 12u);
+                const uint16_t src[4] = {(uint16_t)w8, (uint16_t)w12, sec ? psx_mod_read_half(e2 + 16u) : psx_mod_read_half(e2 + 6u),
+                                         sec ? psx_mod_read_half(e2 + 18u) : 0};
+                for (int k = 0; k < nvx && found; ++k) {
+                    int m = -1;
+                    for (int j = 0; j < nvx; ++j) if (wi[j] == mir[vi[k]]) m = j;
+                    if (m < 0) found = 0; else uvs[k] = src[m];
+                }
+                if (!found || g == f) continue;
+                uint16_t* o = t->uv[t->base[sec] + f];
+                for (int k = 0; k < nvx; ++k) o[k] = uvs[k];
+                o[4] = (uint16_t)(w8 >> 16);   /* the clut of the mirrored face (never 0 here) */
+                ++fixed;
+                break;
+            }
+        }
+    }
+    if (!fixed) { free(t->uv); t->uv = NULL; }
+}
+
+/* Faces whose texture was borrowed from a part with a drawing on it. A model
+ * (its vertex and face counts) and a texture box; the faces wholly inside it
+ * take another column range of the same page. */
+typedef struct { int nv, n0, n1, ulo, uhi, vlo, vhi, to_ulo, to_uhi, to_vlo, to_vhi; } ArtPatch;
+static const ArtPatch k_art[] = {
+    /* the kitchen's green cupboard. Its front stops 3 texels short of the
+     * drawing's right edge, cutting off the right door's hinges (the left
+     * door shows its own): the whole width */
+    {42, 11, 9, 204, 252, 3, 65, 204, 255, 3, 65},
+    /* its sides took the middle of the left door, with the door's diagonal
+     * shine, stretched over the whole height: a plain patch of the right
+     * door instead, so the side reads as a side, not the door going round
+     * the corner (later entries win) */
+    {42, 11, 9, 206, 222, 12, 58, 244, 250, 25, 52},
+};
+/* Single corners whose texture point disagrees with the same corner in the
+ * face next to it: model (counts), section, face, corner, the right point. */
+typedef struct { int nv, n0, n1, sec, face, k, u, v; } UvPoint;
+static const UvPoint k_uvpts[] = {
+    /* the kitchen fridge's door: its pale rim is drawn at texels 3-4; the
+     * lower front takes the right-hand corner at mid height at 3, the upper
+     * at 4, so the rim steps a texel there */
+    {39, 64, 1, 0, 13, 1, 3, 187},
+};
+/* Texture rows that the faces of one drawing disagree on by a texel: a model
+ * (counts), the texture page (low 5 bits), a texture box the faces lie wholly
+ * in, and a row moved to another. Each panel of a wall then shows the drawing
+ * a texel higher or lower than the next, a step at every seam. */
+typedef struct { int nv, n0, n1, page, ulo, uhi, vlo, vhi, from, to; } RowSnap;
+static const RowSnap k_rows[] = {
+    /* the study's bookcases: the books run from row 160 to 207, but some
+     * panels start at 161 or end at 208, so the shelves jump at the seams */
+    {342, 261, 47, 0x0D, 0, 40, 158, 210, 161, 160},
+    {342, 261, 47, 0x0D, 0, 40, 158, 210, 208, 207},
+    /* the garden fence: its foot takes row 255, which the game never
+     * reaches (a texture's far edge is not drawn) and holds a pale blue
+     * line: a sky-coloured hairline between fence and lawn */
+    {207, 178, 31, 0x0D, 72, 105, 222, 255, 255, 254},
+};
+static void art_patch(Layers* t, int nv, const int* n, const uint32_t* sec_at, int total) {
+    for (size_t a = 0; a < sizeof k_rows / sizeof k_rows[0]; ++a) {
+        const RowSnap* rs = &k_rows[a];
+        if (nv != rs->nv || n[0] != rs->n0 || n[1] != rs->n1) continue;
+        for (int sec = 0; sec < 4; ++sec) {
+            const int quad = sec & 1, nvx = quad ? 4 : 3;
+            for (int f = 0; f < n[sec]; ++f) {
+                const uint32_t e = sec_at[sec] + 8u + (quad ? 20u : 16u) * (uint32_t)f;
+                const uint32_t w8 = psx_mod_read_word(e + 8u), w12 = psx_mod_read_word(e + 12u);
+                if (!(w8 >> 16) || (int)((w12 >> 16) & 0x1Fu) != rs->page) continue;
+                uint16_t uv[4] = {(uint16_t)w8, (uint16_t)w12, quad ? psx_mod_read_half(e + 16u) : psx_mod_read_half(e + 6u),
+                                  quad ? psx_mod_read_half(e + 18u) : 0};
+                if (t->uv && t->uv[t->base[sec] + f][4])
+                    for (int k = 0; k < nvx; ++k) uv[k] = t->uv[t->base[sec] + f][k];
+                int in = 1, hit = 0;
+                for (int k = 0; k < nvx && in; ++k) {
+                    const int u = uv[k] & 0xFF, v = uv[k] >> 8;
+                    in = u >= rs->ulo && u <= rs->uhi && v >= rs->vlo && v <= rs->vhi;
+                    hit |= v == rs->from;
+                }
+                if (!in || !hit) continue;
+                if (!t->uv && !(t->uv = (uint16_t(*)[5])calloc((size_t)total, sizeof *t->uv))) return;
+                uint16_t* o = t->uv[t->base[sec] + f];
+                for (int k = 0; k < nvx; ++k)
+                    o[k] = (uv[k] >> 8) == rs->from ? (uint16_t)(rs->to << 8 | (uv[k] & 0xFF)) : uv[k];
+                o[4] = (uint16_t)(w8 >> 16);
+            }
+        }
+    }
+    for (size_t a = 0; a < sizeof k_uvpts / sizeof k_uvpts[0]; ++a) {
+        const UvPoint* up = &k_uvpts[a];
+        if (nv != up->nv || n[0] != up->n0 || n[1] != up->n1 || up->face >= n[up->sec]) continue;
+        const int quad = up->sec & 1, nvx = quad ? 4 : 3;
+        const uint32_t e = sec_at[up->sec] + 8u + (quad ? 20u : 16u) * (uint32_t)up->face;
+        const uint32_t w8 = psx_mod_read_word(e + 8u), w12 = psx_mod_read_word(e + 12u);
+        if (!(w8 >> 16)) continue;
+        if (!t->uv && !(t->uv = (uint16_t(*)[5])calloc((size_t)total, sizeof *t->uv))) return;
+        uint16_t* o = t->uv[t->base[up->sec] + up->face];
+        if (!o[4]) {
+            const uint16_t uv[4] = {(uint16_t)w8, (uint16_t)w12, quad ? psx_mod_read_half(e + 16u) : psx_mod_read_half(e + 6u),
+                                    quad ? psx_mod_read_half(e + 18u) : 0};
+            for (int k = 0; k < nvx; ++k) o[k] = uv[k];
+            o[4] = (uint16_t)(w8 >> 16);
+        }
+        o[up->k] = (uint16_t)(up->v << 8 | up->u);
+    }
+    for (size_t a = 0; a < sizeof k_art / sizeof k_art[0]; ++a) {
+        const ArtPatch* ap = &k_art[a];
+        if (nv != ap->nv || n[0] != ap->n0 || n[1] != ap->n1) continue;
+        for (int sec = 0; sec < 4; ++sec) {
+            const int quad = sec & 1, nvx = quad ? 4 : 3;
+            for (int f = 0; f < n[sec]; ++f) {
+                const uint32_t e = sec_at[sec] + 8u + (quad ? 20u : 16u) * (uint32_t)f;
+                const uint32_t w8 = psx_mod_read_word(e + 8u), w12 = psx_mod_read_word(e + 12u);
+                uint16_t uv[4] = {(uint16_t)w8, (uint16_t)w12, quad ? psx_mod_read_half(e + 16u) : psx_mod_read_half(e + 6u),
+                                  quad ? psx_mod_read_half(e + 18u) : 0};
+                int in = 1;
+                for (int k = 0; k < nvx && in; ++k) {
+                    const int u = uv[k] & 0xFF, v = uv[k] >> 8;
+                    in = u >= ap->ulo && u <= ap->uhi && v >= ap->vlo && v <= ap->vhi;
+                }
+                if (!in || !(w8 >> 16)) continue;
+                if (!t->uv && !(t->uv = (uint16_t(*)[5])calloc((size_t)total, sizeof *t->uv))) return;
+                uint16_t* o = t->uv[t->base[sec] + f];
+                for (int k = 0; k < nvx; ++k) {
+                    const int u = uv[k] & 0xFF;
+                    const int v = uv[k] >> 8;
+                    const int nu = ap->to_ulo + (u - ap->ulo) * (ap->to_uhi - ap->to_ulo) / (ap->uhi - ap->ulo);
+                    const int nv2 = 2 * v < ap->vlo + ap->vhi ? ap->to_vlo : ap->to_vhi;   /* top or foot */
+                    o[k] = (uint16_t)(nv2 << 8 | nu);
+                }
+                o[4] = (uint16_t)(w8 >> 16);
+            }
+        }
+    }
+}
+
+/* Models moved for the look only (the game's own data is left alone): a
+ * model (vertex and face counts, its first vertex) shifted along its own z. */
+typedef struct { int nv, n0, n1, x0, y0, z0, dx, dz; } ModelShift;
+static const ModelShift k_shift[] = {
+    /* the kitchen cooker's oven door (an object of its own, it drops open):
+     * its edge sat 19 units behind the cooker's front, the frame round it
+     * showing the lilac inside; brought up so the edge meets the front and
+     * the panel stands a little proud, as a door's does; and 5 right, its
+     * middle was 5.5 left of the opening's (dx: worked out from the cooker,
+     * see oven_dx) */
+    {9, 10, 1, 93, 0, 0, 5, -18},
+};
+/* The game puts the oven door at x 343 in every level (0x8004ED38 and on,
+ * a constant), but each level has its cooker unit (UNITS01 or UNITS06, the
+ * oven opening the same in both, its middle 300 right of the unit's) at its
+ * own x, 36 to 48: the door is brought to the opening's middle */
+static int oven_dx(int fallback) {
+    uint32_t in;
+    for (int k = 0; (in = tj_room_slot(k)) != 0; ++k) {
+        uint32_t o = psx_mod_read_word(in + 776u);
+        for (int guard = 0; o >= 0x80000000u && guard < 512; ++guard, o = psx_mod_read_word(o + 180u)) {
+            const uint32_t model = psx_mod_read_word(o + 176u);
+            if (model < 0x80000000u) continue;
+            const int nv = (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 4u) + 4u);
+            const int n0 = (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 12u) + 4u);
+            const int n1 = (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 16u) + 4u);
+            if ((nv == 225 && n0 == 136 && n1 == 33) || (nv == 195 && n0 == 121 && n1 == 29))
+                return (int16_t)psx_mod_read_half(o) + 300 - 343;
+        }
+    }
+    return fallback;
+}
+static int model_shift(uint32_t model, int nv, int* dx) {
+    if (dx) *dx = 0;
+    const uint32_t vs = model + psx_mod_read_word(model + 4u);
+    for (size_t a = 0; a < sizeof k_shift / sizeof k_shift[0]; ++a) {
+        const ModelShift* m = &k_shift[a];
+        if (nv != m->nv || (int16_t)psx_mod_read_half(vs + 8u) != m->x0 || (int16_t)psx_mod_read_half(vs + 10u) != m->y0 ||
+            (int16_t)psx_mod_read_half(vs + 12u) != m->z0) continue;
+        if ((int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 12u) + 4u) != m->n0 ||
+            (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 16u) + 4u) != m->n1) continue;
+        if (dx) *dx = a == 0 ? oven_dx(m->dx) : m->dx;
+        return m->dz;
+    }
+    return 0;
+}
+
+/* A face coloured from a speck of texture (2 x 2 texels or so, meant as one
+ * colour): smoothing spreads that speck's few texels across the whole face,
+ * differently on each triangle, and a flat side shows diagonal bands. One
+ * texel, the same for all its faces. */
+static void solid_speck(uint16_t* uv, int n) {
+    int ulo = 255, uhi = 0, vlo = 255, vhi = 0;
+    for (int k = 0; k < n; ++k) {
+        const int u = uv[k] & 0xFF, v = uv[k] >> 8;
+        if (u < ulo) ulo = u; if (u > uhi) uhi = u;
+        if (v < vlo) vlo = v; if (v > vhi) vhi = v;
+    }
+    if (uhi - ulo > 2 || vhi - vlo > 2) return;
+    for (int k = 0; k < n; ++k) uv[k] = (uint16_t)(ulo | vlo << 8);
+}
 
 static uint32_t emit(uint32_t prim, uint32_t ot, int slot, const int* vi, int n,
                      uint32_t nverts, uint8_t code, uint16_t clut, uint16_t tpage,
@@ -195,8 +569,29 @@ static uint32_t emit(uint32_t prim, uint32_t ot, int slot, const int* vi, int n,
     for (int k = 0; k < n; ++k)
         if ((uint32_t)vi[k] >= nverts || s_v[vi[k]].z < NEAR_Z) return prim;
     const Vtx *a = &s_v[vi[0]], *b = &s_v[vi[1]], *c = &s_v[vi[2]];
-    /* NCLIP on the first three vertices; the game keeps negative only */
-    if ((b->sx - a->sx) * (c->sy - a->sy) - (c->sx - a->sx) * (b->sy - a->sy) >= 0.0f) return prim;
+    /* NCLIP on the first three vertices; the game keeps negative only. A
+     * quad by its whole outline: a bent one seen nearly edge on (the
+     * hammock's cloth) had the first triangle turned away on both of its
+     * sides, front face and back face, and left a hole; at 320 wide a sliver
+     * under a pixel, at today's sizes the fence showing through */
+    float ncl = (b->sx - a->sx) * (c->sy - a->sy) - (c->sx - a->sx) * (b->sy - a->sy);
+    if (n == 4) {
+        static const int o[4] = {0, 1, 3, 2};
+        ncl = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const Vtx *p0 = &s_v[vi[o[k]]], *p1 = &s_v[vi[o[(k + 1) & 3]]];
+            ncl += p0->sx * p1->sy - p1->sx * p0->sy;
+        }
+    }
+    if (ncl >= 0.0f) return prim;
+    if (!(s_ncuts | s_bd_on[0] | s_bd_on[1])) {     /* those are cut and moved: off_view, piece by piece */
+        int left = 1, right = 1;
+        for (int k = 0; k < n; ++k) {
+            if (s_v[vi[k]].sx >= s_col_lo) left = 0;
+            if (s_v[vi[k]].sx <= s_col_hi) right = 0;
+        }
+        if (left | right) return prim;
+    }
     if (slot != 2 && (slot < 50 || slot > 767)) return prim;
     PSXModNativePoly p;
     memset(&p, 0, sizeof p);
@@ -206,6 +601,7 @@ static uint32_t emit(uint32_t prim, uint32_t ot, int slot, const int* vi, int n,
     p.tpage = tpage;
     p.zbias = s_zbias;
     p.flags = s_flags;
+
     /* the OT index the original would use: slot plus the object's offset (the
      * bias is in z units, 4 per OT word) */
     p.zorder = 4.0f * (float)slot + s_zbias;
@@ -222,6 +618,10 @@ static uint32_t emit(uint32_t prim, uint32_t ot, int slot, const int* vi, int n,
         const uint32_t done = shell_poly(prim, entry, &p, vi, uv, col);
         if (done) return done;
     }
+    if (s_bd_on[0] | s_bd_on[1]) {
+        const uint32_t done = backdrop_poly(prim, entry, &p, vi, uv, col);
+        if (done) return done;
+    }
     if (!prim_room(prim)) return prim;
     if (n == 4 && (code & 0x04) && s_proj.on) {
         /* A textured quad whose UVs are no parallelogram bends its texture
@@ -231,7 +631,7 @@ static uint32_t emit(uint32_t prim, uint32_t ot, int slot, const int* vi, int n,
          * the mapping the quad describes; every piece keeps the quad's OT
          * entry and ordering depth. */
         const float err = bend_err(vi, uv);
-        if (err >= 0.25f) return emit_split(prim, entry, &p, vi, uv, col, err >= 1.0f ? 3 : 2);
+        if (err >= 0.25f && !s_nogrid) return emit_split(prim, entry, &p, vi, uv, col, err >= 1.0f ? 3 : 2);
     }
     const uint32_t word = psx_mod_native_poly(&p);
     if (!word) return prim;
@@ -249,7 +649,133 @@ static int s_npieces, s_cappieces;   /* the free pieces (see below) */
 static float s_actor_bias = 340.0f;
 
 
+/* The wooden board on a wall's cut front edge: most rooms have it in their
+ * model (the laundry, the study, the kitchen: 71 wide, page 0x0E, clut 0x13D);
+ * some never needed it at 4:3, their wall just ends where a wide picture now
+ * sees it. A model (counts) and the side wall's plane x; the board's depth,
+ * height and rail come from that wall's corners. */
+typedef struct { int nv, n0, n1, x; } EndCap;
+static const EndCap k_caps[] = {
+    /* (not the sides with a bay window, the billiard room's and the dining
+     * room's left: the bay stands out past the wall, a board would cross
+     * its window, and the game's own piece under the sill is there) */
+    {426, 298, 68, 1059},                           /* the billiard room (GAMERM03) */
+    {282, 238, 40, 1059},                           /* and its other version (GAMERM02) */
+    {207, 178, 31, -1273},                          /* the garden: the house (GARDEN06) */
+    {141, 105, 29, -1273},                          /* (GARDEN04) */
+    {171, 141, 24, 1060},                           /* the dining room (DINROOM) */
+    {195, 226, 9, -1269}, {195, 226, 9, 1273},     /* a living room (LIVING07; LIVING01 has its own) */
+    {120, 115, 11, -1272},                          /* the alley's left (ALLEY06; its right has one) */
+};
+/* Faces a model lacks, a side never meant to be seen: which model (counts), corners, picture. */
+typedef struct { int nv, n0, n1; int16_t at[4][3]; uint16_t uv[4], clut, tpage; } OwnFace;
+static const OwnFace k_own[] = {
+#define SILL {{-1169, -100, -344}, {-1168, 0, -343}, {-1060, -99, -340}, {-1060, 0, -339}}, \
+             {55 | 175 << 8, 55 | 205 << 8, 27 | 175 << 8, 27 | 205 << 8}, 0x13D, 0x2C0E
+    {426, 298, 68, SILL}, {282, 238, 40, SILL},     /* the billiard rooms: under the bay window's sill, the dining room's */
+    /* the laundry (LBASKET, every level): the pile of folded clothes by the basket has a
+     * front, a left side and a top; its right side, with the left one's picture */
+    {45, 38, 7, {{-60, -62, -30}, {-60, -1, -30}, {-77, -63, 42}, {-68, -1, 42}},
+     {187 | 242 << 8, 187 | 254 << 8, 180 | 242 << 8, 180 | 254 << 8}, 0x117C, 0x240C},
+};
+static uint32_t end_caps(uint32_t prim, uint32_t ot, uint32_t model, uint32_t vs, int nv,
+                         const int64_t* r, int64_t tx, int64_t ty, int64_t tz, float ofx, float ofy, float h, float xs) {
+    if (nv + 6 > MAX_VERTS) return prim;
+    const int n0 = (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 12u) + 4u);
+    const int n1 = (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 16u) + 4u);
+    for (size_t a = 0; a < sizeof k_caps / sizeof k_caps[0]; ++a) {
+        const EndCap* c = &k_caps[a];
+        if (nv != c->nv || n0 != c->n0 || n1 != c->n1) continue;
+        int zf = 32767, top = 0, any = 0;
+        for (int i = 0; i < nv; ++i) {
+            const uint32_t e = vs + 8u + 8u * (uint32_t)i;
+            if ((int16_t)psx_mod_read_half(e) != c->x) continue;
+            const int y = (int16_t)psx_mod_read_half(e + 2u), z = (int16_t)psx_mod_read_half(e + 4u);
+            if (z < zf) zf = z;
+            if (y < top) top = y;
+            any = 1;
+        }
+        if (!any || top > -50) continue;
+        int rail = top * 45 / 100, best = 1 << 30;   /* the rail: the wall's corner nearest 45% up */
+        for (int i = 0; i < nv; ++i) {
+            const uint32_t e = vs + 8u + 8u * (uint32_t)i;
+            if ((int16_t)psx_mod_read_half(e) != c->x) continue;
+            const int y = (int16_t)psx_mod_read_half(e + 2u);
+            if (y >= -10 || y <= top + 10) continue;
+            const int dd = abs(y - top * 45 / 100);
+            if (dd < best) { best = dd; rail = y; }
+        }
+        const int out = c->x < 0 ? -71 : 71, in = c->x < 0 ? 4 : -4;   /* a little into the wall: no seam */
+        /* inner foot, inner rail, inner top, outer foot, outer rail, outer top */
+        const int px[6] = {c->x + in, c->x + in, c->x + in, c->x + out, c->x + out, c->x + out};
+        const int py[6] = {0, rail, top, 0, rail, top};
+        for (int i = 0; i < 6; ++i) {
+            const int64_t x = px[i], y = py[i], z = zf - 1;
+            const int64_t m1 = tx * 4096 + r[0] * x + r[1] * y + r[2] * z;
+            const int64_t m2 = ty * 4096 + r[3] * x + r[4] * y + r[5] * z;
+            const int64_t m3 = tz * 4096 + r[6] * x + r[7] * y + r[8] * z;
+            Vtx* v = &s_v[nv + i];
+            const int64_t sz = m3 >> 12;
+            v->sz = (int32_t)(sz < 0 ? 0 : sz > 0xFFFF ? 0xFFFF : sz);
+            v->z = (float)m3 / 4096.0f;
+            v->vx = (float)m1 / 4096.0f;
+            v->vy = (float)m2 / 4096.0f;
+            if (v->z >= NEAR_Z) {
+                const float k = h / v->z;
+                v->sx = ofx + (float)m1 / 4096.0f * k * xs;
+                v->sy = ofy + (float)m2 / 4096.0f * k;
+            }
+        }
+        /* as the other rooms' boards: u 27 inside to 55 outside; the lower
+         * part v 186 (foot) to 220 (rail), the upper 227 (rail) to 185 (top) */
+        const int b = nv;
+        const int lo_l[4] = {b + 0, b + 1, b + 3, b + 4}, up_l[4] = {b + 1, b + 2, b + 4, b + 5};
+        const int lo_r[4] = {b + 1, b + 0, b + 4, b + 3}, up_r[4] = {b + 2, b + 1, b + 5, b + 4};
+        const uint16_t uvlo_l[4] = {27 | 186 << 8, 27 | 220 << 8, 55 | 186 << 8, 55 | 220 << 8};
+        const uint16_t uvup_l[4] = {27 | 227 << 8, 27 | 185 << 8, 55 | 227 << 8, 55 | 185 << 8};
+        const uint16_t uvlo_r[4] = {27 | 220 << 8, 27 | 186 << 8, 55 | 220 << 8, 55 | 186 << 8};
+        const uint16_t uvup_r[4] = {27 | 185 << 8, 27 | 227 << 8, 55 | 185 << 8, 55 | 227 << 8};
+        const int left = c->x < 0;
+        for (int part = 0; part < 2; ++part) {
+            const int* vi = part ? (left ? up_l : up_r) : (left ? lo_l : lo_r);
+            const uint16_t* uv = part ? (left ? uvup_l : uvup_r) : (left ? uvlo_l : uvlo_r);
+            int slot = 0;
+            for (int k = 0; k < 4; ++k) slot += s_v[vi[k]].sz;
+            prim = emit(prim, ot, slot >> 4, vi, 4, (uint32_t)(nv + 6), 0x2C, 0x13D, 0x240E, uv, NULL);
+        }
+    }
+    /* the brown board under a bay window's sill at the front: the dining
+     * room has it (DINROOM section 1 face 14), the billiard room, the same
+     * bay with the same corners, lacks it: the dining room's face */
+    for (size_t a = 0; a < sizeof k_own / sizeof k_own[0]; ++a) {
+        if (nv != k_own[a].nv || n0 != k_own[a].n0 || n1 != k_own[a].n1) continue;
+        int vi[4], slot = 0;
+        for (int i = 0; i < 4; ++i) {
+            const int64_t x = k_own[a].at[i][0], y = k_own[a].at[i][1], z = k_own[a].at[i][2];
+            const int64_t m1 = tx * 4096 + r[0] * x + r[1] * y + r[2] * z;
+            const int64_t m2 = ty * 4096 + r[3] * x + r[4] * y + r[5] * z;
+            const int64_t m3 = tz * 4096 + r[6] * x + r[7] * y + r[8] * z;
+            Vtx* v = &s_v[nv + i];
+            const int64_t sz = m3 >> 12;
+            v->sz = (int32_t)(sz < 0 ? 0 : sz > 0xFFFF ? 0xFFFF : sz);
+            v->z = (float)m3 / 4096.0f;
+            v->vx = (float)m1 / 4096.0f;
+            v->vy = (float)m2 / 4096.0f;
+            if (v->z >= NEAR_Z) {
+                const float k = h / v->z;
+                v->sx = ofx + (float)m1 / 4096.0f * k * xs;
+                v->sy = ofy + (float)m2 / 4096.0f * k;
+            }
+            vi[i] = nv + i;
+            slot += v->sz;
+        }
+        prim = emit(prim, ot, slot >> 4, vi, 4, (uint32_t)(nv + 4), 0x2C, k_own[a].clut, k_own[a].tpage, k_own[a].uv, NULL);
+    }
+    return prim;
+}
+
 static int draw_model_filter(struct CPUState* cpu, uint32_t address) {
+    if (s_on) view_columns();
     const int flat = (address & 0x1FFFFFFFu) == (FN_DRAW_FLAT & 0x1FFFFFFFu);
     if (!s_on || !psx_mod_native_supported()) return 0;
     const uint32_t model = cpu->gpr[4], ot = cpu->gpr[5], box = cpu->gpr[6];
@@ -287,10 +813,15 @@ static int draw_model_filter(struct CPUState* cpu, uint32_t address) {
     int32_t nv = (int16_t)psx_mod_read_half(vs + 4u);
     if (nv < 0) nv = 0;
     if (nv > MAX_VERTS) nv = MAX_VERTS;
+    int dx;
+    const int dz = model_shift(model, nv, &dx);
     for (int32_t i = 0; i < nv; ++i) {
         const uint32_t e = vs + 8u + 8u * (uint32_t)i;
-        const int64_t x = (int16_t)psx_mod_read_half(e), y = (int16_t)psx_mod_read_half(e + 2u),
-                      z = (int16_t)psx_mod_read_half(e + 4u);
+        int64_t x = (int16_t)psx_mod_read_half(e), y = (int16_t)psx_mod_read_half(e + 2u),
+                z = (int16_t)psx_mod_read_half(e + 4u);
+        x += dx;
+        z += dz;
+        s_mx[i] = (int16_t)x;
         const int64_t m1 = tx * 4096 + r[0] * x + r[1] * y + r[2] * z;
         const int64_t m2 = ty * 4096 + r[3] * x + r[4] * y + r[5] * z;
         const int64_t m3 = tz * 4096 + r[6] * x + r[7] * y + r[8] * z;
@@ -311,6 +842,13 @@ static int draw_model_filter(struct CPUState* cpu, uint32_t address) {
     if (!flat) shell_begin(cpu, model);
     uint32_t prim = psx_mod_read_word(PRIM_PTR);
     const uint32_t colors = model + 8u + psx_mod_read_word(model + 28u);
+    int lay_base[4];
+    s_last_layers = NULL;
+    const uint8_t* lay = flat ? NULL : layered_faces(model, vs, nv, lay_base);
+    const uint16_t (*uvfix)[5] = s_last_layers && lay ? (const uint16_t(*)[5])s_last_layers->uv : NULL;
+    const uint32_t flags_was = s_flags;
+    s_nogrid = nv == 105 && (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 12u) + 4u) == 70 &&
+               (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 16u) + 4u) == 33;
     for (int sec = 0; sec < 4; ++sec) {
         const int quad = sec & 1, shaded = sec >> 1, nvx = quad ? 4 : 3;
         const uint32_t s = model + psx_mod_read_word(model + 12u + 4u * (uint32_t)sec);
@@ -328,6 +866,12 @@ static int draw_model_filter(struct CPUState* cpu, uint32_t address) {
             } else {
                 uv[2] = psx_mod_read_half(e + 6u);
             }
+            uint32_t w8c = w8;
+            if (uvfix && uvfix[lay_base[sec] + f][4]) {
+                for (int k = 0; k < nvx; ++k) uv[k] = uvfix[lay_base[sec] + f][k];
+                w8c = (w8 & 0xFFFFu) | (uint32_t)uvfix[lay_base[sec] + f][4] << 16;
+            }
+            solid_speck(uv, nvx);
             int slot = 0;
             for (int k = 0; k < nvx; ++k)
                 if ((uint32_t)vi[k] < (uint32_t)nv) slot += s_v[vi[k]].sz;
@@ -338,10 +882,19 @@ static int draw_model_filter(struct CPUState* cpu, uint32_t address) {
             uint8_t code;
             if (!quad && !shaded) code = (uint8_t)(w12 >> 24);   /* the model's own (semi) */
             else code = quad ? (shaded ? 0x3C : 0x2C) : 0x34;
-            prim = emit(prim, ot, slot, vi, nvx, (uint32_t)nv, code, (uint16_t)(w8 >> 16),
+            if (lay && flags_was == PSX_MOD_NATIVE_ORDERED && !lay[lay_base[sec] + f]) s_flags = PSX_MOD_NATIVE_EXACT;
+            /* the hammock's cloth underneath (palette 0xC7D, a shade darker)
+             * is only ever seen as a sliver along the sagging edge, a dark
+             * line coming and going as the camera moves: the top's blue */
+            if (s_nogrid && (w8c >> 16) == 0x0C7Du) w8c = (w8c & 0xFFFFu) | 0x0C3Eu << 16;
+            prim = emit(prim, ot, slot, vi, nvx, (uint32_t)nv, code, (uint16_t)(w8c >> 16),
                         (uint16_t)(w12 >> 16), uv, shaded ? col : NULL);
+            s_flags = flags_was;
         }
     }
+    s_nogrid = 0;
+    s_bd_on[0] = s_bd_on[1] = 0;
+    if (!flat) prim = end_caps(prim, ot, model, vs, nv, r, tx, ty, tz, ofx, ofy, h, xs);
     psx_mod_write_word(PRIM_PTR, prim);
     s_ncuts = 0;
     s_proj.on = 0;
@@ -367,6 +920,7 @@ static int draw_model_filter(struct CPUState* cpu, uint32_t address) {
 
 static uint32_t link_poly(uint32_t prim, uint32_t entry, const PSXModNativePoly* p) {
     if (!prim_room(prim)) return prim;
+    if (off_view(p)) return prim;
     const uint32_t word = psx_mod_native_poly(p);
     if (!word) return prim;
     psx_mod_write_word(prim, psx_mod_read_word(entry) | 0x01000000u);
@@ -396,8 +950,8 @@ static Vtx project(const int64_t* r, int64_t tx, int64_t ty, int64_t tz, float o
 /* 0x8004FA9C: the loaded room with this id (3 slots of 832 bytes) */
 static uint32_t room_of(struct CPUState* cpu, uint32_t id) {
     (void)cpu;
-    for (uint32_t k = 0; k < 3; ++k) {
-        const uint32_t slot = 0x8006D588u + 832u * k;
+    uint32_t slot;
+    for (int k = 0; (slot = tj_room_slot(k)) != 0; ++k) {
         if (psx_mod_read_byte(slot + 0x33Eu) == 0 && (int8_t)psx_mod_read_byte(slot + 0x33Fu) == (int8_t)(id & 0xFFu))
             return slot;
     }
@@ -438,7 +992,7 @@ typedef struct { int room, first, last; float half, minz, maxz; int surf; } Wall
 static WallSeg* s_segs;
 static Wall* s_walls;
 static int s_nsegs, s_capsegs, s_nwalls, s_capwalls;
-static struct { int on, room; float x, z; } s_was[2];
+static struct { int on, room; float x, z; } s_was[4];
 
 #define PLAN_MAX 512
 typedef struct { float x, z; } Pt;
@@ -664,7 +1218,7 @@ static int seg_stops(const WallSeg* g, float x, float z) {
 /* h: the height it is drawn at, which follows a step gradually; g: the height
  * of the ground it stands on (its own in the air) */
 typedef struct { uint32_t obj, frame; int room, surf; float h, g, vy, x, z; } Lift;
-static Lift s_lift[2], s_olift[64];
+static Lift s_lift[4], s_olift[64];
 static uint32_t s_frame;
 static int s_view;
 
@@ -848,6 +1402,8 @@ void tj_pieces_load(const char* folder, const char* level) {
 }
 
 typedef struct { const int64_t* r; int64_t tx, ty, tz; float ofx, ofy, h, xs; } Cam;
+static int front_plane(const Cam* cam, float x, float zf, const float* inside, float* pl);
+static int side_front(uint32_t model, float X, float* zf, float* xo, float* ystep, float* xlow, float* zfs);
 
 static Vtx project_f(const Cam* k, const float* p) {
     const int64_t* r = k->r;
@@ -1346,7 +1902,7 @@ static int is_loose(uint32_t o) {
 }
 
 /* the object let go of last by each actor, and how high the actor was */
-static struct { uint32_t obj, frame; float h; } s_rel[2];
+static struct { uint32_t obj, frame; float h; } s_rel[4];
 static int obj_y(uint32_t o) { return (int16_t)psx_mod_read_half(o + 2u); }
 
 /* The height of the ground a loose object counts its own y from, once a
@@ -1369,16 +1925,16 @@ static Lift* obj_lift(uint32_t o, int room) {
     float feet = 1e9f;       /* new: as high as who let go of it, or on top */
     int by = 0;
     if (fresh)
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < tj_players(); ++i)
             if (s_lift[i].room == room && fabsf(s_lift[i].x - x) + fabsf(s_lift[i].z - z) < 150.0f) { feet = s_lift[i].h; by = 1; }
-    for (int i = 0; i < 2 && fresh; ++i)
+    for (int i = 0; i < tj_players() && fresh; ++i)
         if (s_rel[i].obj == o && s_frame - s_rel[i].frame < 8u) { feet = s_rel[i].h; by = 1; s_rel[i].obj = 0; }
     l->obj = o;
     const int y = obj_y(o);
     /* in someone's hand: as high as who holds it, its y is the hand's */
     const int moves = psx_mod_read_half(o + 16u) || psx_mod_read_half(o + 18u) || psx_mod_read_half(o + 20u);
     if (y < 0 && !moves)
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < tj_players(); ++i) {
             if (s_lift[i].room != room || hypotf(s_lift[i].x - x, s_lift[i].z - z) > 170.0f) continue;
             l->h = l->g = s_lift[i].h;
             l->surf = s_lift[i].surf;
@@ -1450,7 +2006,7 @@ static int thrown_filter(struct CPUState* cpu, uint32_t address) {
     const float vx = (float)vx16 / 16.0f, vz = (float)vz16 / 16.0f;
     if (fabsf(vx) + fabsf(vz) < 0.5f) return 0;
     uint32_t who = psx_mod_read_word(o + 188u);
-    if (who != psx_mod_read_word(VIEWS) && who != psx_mod_read_word(VIEWS + 4u)) who = psx_mod_read_word(VIEWS);
+    if (tj_actor_slot(who) < 0) who = psx_mod_read_word(VIEWS);
     if (!who) return 0;
     const int room = (int8_t)psx_mod_read_byte(who + 692u);
     float low = 1e9f;        /* the height of its underside */
@@ -1514,14 +2070,13 @@ static void door_restore(int i);
 static int move_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     if (g_tj_half == 2) return 1;        /* 60 fps: this step is done */
-    door_restore(0);
-    door_restore(1);
+    for (int i = 0; i < 4; ++i) door_restore(i);
     if (!s_nsegs) return 0;
-    for (int slot = 0; slot < 2; ++slot) {
-        const uint32_t a = psx_mod_read_word(VIEWS + 4u * (uint32_t)slot);
+    for (int slot = 0; slot < tj_players(); ++slot) {
+        const uint32_t a = tj_actor(slot);
         if (!a) continue;
         const int room = (int8_t)psx_mod_read_byte(a + 692u);
-        const float reach_r = psx_mod_read_byte(a + 693u) == 1 ? 60.0f : 38.0f;
+        const float reach_r = psx_mod_read_byte(a + 237u) != 190u ? 60.0f : 38.0f;
         const float px = (float)(int16_t)psx_mod_read_half(a), pz = (float)(int16_t)psx_mod_read_half(a + 4u);
         float vx = (float)(int16_t)psx_mod_read_half(a + 8u), vz = (float)(int16_t)psx_mod_read_half(a + 12u);
         if (vx == 0 && vz == 0) continue;
@@ -1576,12 +2131,10 @@ static int move_filter(struct CPUState* cpu, uint32_t address) {
  * A character arriving on a door cell does not go back until it steps off. */
 #define FN_PLAYER_DOORS 0x80042458u
 #define FN_ROOM_CHANGE  0x80042984u
-static struct { uint32_t actor; int last, pending; int16_t vx; } s_door[2];
+static struct { uint32_t actor; int last, pending; int16_t vx; } s_door[4];
 
 static int door_slot(uint32_t a) {
-    for (int i = 0; i < 2; ++i)
-        if (psx_mod_read_word(VIEWS + 4u * (uint32_t)i) == a) return i;
-    return -1;
+    return tj_actor_slot(a);
 }
 
 static void door_restore(int i) {
@@ -1624,6 +2177,9 @@ static int door_filter(struct CPUState* cpu, uint32_t address) {
 
 static int room_change_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
+    /* the doorways are worked out again: rooms come and go in memory as
+     * one goes through doors, and what was read half loaded must not stay */
+    s_portal_rooms = 0;
     const int i = door_slot(cpu->gpr[4]);
     if (i >= 0 && s_door[i].pending) {
         s_door[i].vx = 0;           /* it arrives standing */
@@ -1812,6 +2368,100 @@ static int list_doors(const Grid* g) {
     return n;
 }
 
+/* ---- where a match starts ---------------------------------------------------
+ * The game puts the characters in fixed places, a third and a fourth stand beside
+ * them, and a level's furniture may be right there. Every one keeps its place if
+ * nothing is in the way, else takes the free one nearest to it. Counted from the
+ * game's memory and the level's files only: the same on every PC online. */
+typedef struct { int x0, z0, x1, z1; } Spot;
+
+/* the things standing in a room: the game's own boxes (+140, turned by +26) */
+static int room_things(uint32_t room, Spot* b, int max) {
+    int n = 0, guard = 0;
+    for (uint32_t o = psx_mod_read_word(room + 776u); o && n < max && guard < 200; o = psx_mod_read_word(o + 180u), ++guard) {
+        const uint32_t kind = psx_mod_read_byte(o + 237u), flags = psx_mod_read_word(0x80068200u + 4u * kind);
+        const uint32_t p = psx_mod_read_word(o + 140u);
+        if (!(flags & 0xCu) || kind == 191u || kind == 193u || p < 0x80010000u || p >= 0x80800000u) continue;
+        const int ox = (int16_t)psx_mod_read_half(o), oz = (int16_t)psx_mod_read_half(o + 4u);
+        const double a = (double)(psx_mod_read_half(o + 26u) & 4095) * (3.14159265358979 / 2048.0), c = cos(a), s = sin(a);
+        Spot t = {32767, 32767, -32767, -32767};
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const int lx = (int16_t)psx_mod_read_half(p + (k & 1u ? 8u : 0u)), lz = (int16_t)psx_mod_read_half(p + (k & 2u ? 12u : 4u));
+            const int x = ox + (int)lrint(lx * c + lz * s), z = oz + (int)lrint(lz * c - lx * s);
+            if (x < t.x0) t.x0 = x;
+            if (x > t.x1) t.x1 = x;
+            if (z < t.z0) t.z0 = z;
+            if (z > t.z1) t.z1 = z;
+        }
+        if (t.x1 - t.x0 > 1500 || t.z1 - t.z0 > 1500) continue;     /* no box of a thing */
+        b[n++] = t;
+    }
+    return n;
+}
+
+static int far_from(const Spot* b, int x, int z, int r) {
+    const int dx = x < b->x0 ? b->x0 - x : x > b->x1 ? x - b->x1 : 0, dz = z < b->z0 ? b->z0 - z : z > b->z1 ? z - b->z1 : 0;
+    return dx * dx + dz * dz >= r * r;
+}
+
+void tj_free_places(int n) {
+    static Spot things[96];
+    int px[4], pz[4];
+    uint32_t in[4];
+    for (int i = 0; i < n && i < 4; ++i) {
+        const uint32_t a = tj_actor(i), room = psx_mod_read_word(a + 216u);
+        const int idx = (int8_t)psx_mod_read_byte(a + 692u), body = psx_mod_read_byte(a + 693u) & 1 ? 60 : 38;
+        const int wx = (int16_t)psx_mod_read_half(a), wz = (int16_t)psx_mod_read_half(a + 4u);
+        px[i] = wx; pz[i] = wz; in[i] = room;
+        Grid g;
+        if (!room_grid(room, &g)) continue;
+        const int nt = room_things(room, things, 96), nd = list_doors(&g);
+        int found = 0;
+        /* a crowded room: a little closer each time */
+        for (int close = 0; close < 3 && !found; ++close) {
+            const int gap = 25 >> close, doors = 200 >> close, others = close ? 110 : 190;
+            long best = 0x7FFFFFFF;
+            for (int k = -1; k < 200 * 24; ++k) {
+                const int x = k < 0 ? wx : -g.hw + 20 * (k % 200), z = k < 0 ? wz : -g.hd + 25 * (k / 200);
+                if (x < body + gap - g.hw || x > g.hw - body - gap || z < body + gap - g.hd || z > g.hd - body - gap) continue;
+                const long d = (long)(x - wx) * (x - wx) + 3L * (z - wz) * (z - wz);
+                if (d >= best) continue;
+                int ok = 1;
+                /* not in a thing, nor hidden behind one */
+                for (int t = 0; t < nt && ok; ++t)
+                    ok = far_from(&things[t], x, z, body + gap) &&
+                         (close > 1 || z < things[t].z0 || x + body <= things[t].x0 || x - body >= things[t].x1);
+                for (int t = 0; t < nd && ok; ++t) {
+                    const int* s = s_doors[t].span;
+                    const Spot door = {s[0] < s[2] ? s[0] : s[2], s[1] < s[3] ? s[1] : s[3], s[0] < s[2] ? s[2] : s[0], s[1] < s[3] ? s[3] : s[1]};
+                    ok = far_from(&door, x, z, doors);
+                }
+                for (int j = 0; j < i && ok; ++j)
+                    ok = in[j] != room || (x - px[j]) * (x - px[j]) + (z - pz[j]) * (z - pz[j]) >= others * others;
+                for (int t = 0; t < s_nsegs && ok; ++t) {
+                    const WallSeg* w = &s_segs[t];
+                    if (w->room != idx) continue;
+                    const double dx = w->x1 - w->x0, dz = w->z1 - w->z0, ll = dx * dx + dz * dz;
+                    double f = ll > 0 ? ((x - w->x0) * dx + (z - w->z0) * dz) / ll : 0;
+                    f = f < 0 ? 0 : f > 1 ? 1 : f;
+                    ok = hypot(x - w->x0 - f * dx, z - w->z0 - f * dz) >= w->half + body + gap;
+                }
+                if (!ok) continue;
+                best = d;
+                px[i] = x;
+                pz[i] = z;
+                found = 1;
+                if (k < 0) break;
+            }
+        }
+        if (found) set_pos(a, (float)g.hw, (float)g.hd, (float)px[i], (float)pz[i]);
+        fprintf(stdout, "TOMJERRY: player %d starts at %d %d (wanted %d %d), %d things, %d doors%s\n",
+                i + 1, px[i], pz[i], wx, wz, nt, nd, found ? "" : ", NO ROOM");
+    }
+    fflush(stdout);
+}
+
+
 /* does the level have doors the game's table cannot hold? */
 static int doors_custom(void) {
     const uint32_t base = psx_mod_read_word(LEVEL_ROOMS);
@@ -1857,8 +2507,8 @@ static int slot_load(uint32_t room, const Door* d, uint32_t actor) {
     for (int s = from; s < to; ++s)
         if (slot_used(room, s) && psx_mod_read_byte(slot_info(room, s) + 2u) == d->c && psx_mod_read_byte(slot_info(room, s) + 3u) == d->r) return s;
     int held = 0;
-    for (int i = 0; i < 2; ++i) {
-        const uint32_t o = psx_mod_read_word(VIEWS + 4u * (uint32_t)i);
+    for (int i = 0; i < tj_players(); ++i) {
+        const uint32_t o = tj_actor(i);
         if (!o || o == actor || psx_mod_read_word(o + 216u) != room || psx_mod_read_byte(o + 713u) != 1) continue;
         const int mode = psx_mod_read_half(o + 746u);
         const uint32_t s = psx_mod_read_word(o + 748u);
@@ -1911,12 +2561,12 @@ static int room_doors_filter(struct CPUState* cpu, uint32_t address) {
 
 /* What each CPU character knows: by room kind and door, the room it leads
  * to (-1: never taken), and the door it came in by. */
-static struct { int8_t leads[16][MAX_CELLS]; int came_kind, came; } s_know[3];
+static struct { int8_t leads[16][MAX_CELLS]; int came_kind, came; } s_know[5];   /* four players, and any other */
 static uint32_t s_dice = 0x2545F491u;
 
 static int know_slot(uint32_t a) {
     const int i = door_slot(a);
-    return i < 0 ? 2 : i;
+    return i < 0 || i > 3 ? 4 : i;
 }
 
 static int dice(int n) {
@@ -2249,7 +2899,7 @@ static int sight_filter(struct CPUState* cpu, uint32_t address) {
         if (g->surf == WATER_SIDE) continue;
         if (g->surf >= 0) {     /* a raised edge hides only what is past it and higher up */
             if (seg_seg(ax, az, tx, tz, g->x0, g->z0, g->x1, g->z1) > 0) continue;
-            const int slot = psx_mod_read_word(VIEWS) == a ? 0 : 1;
+            const int slot = tj_actor_slot(a) < 0 ? 1 : tj_actor_slot(a);
             seg_for(slot, a);
             const int stops = seg_stops(g, 0.5f * (g->x0 + g->x1), 0.5f * (g->z0 + g->z1));
             seg_for_none();
@@ -2273,8 +2923,8 @@ static int break_filter(struct CPUState* cpu, uint32_t address) {
 
 static void lifts_frame(void) {
     ++s_frame;
-    for (int i = 0; i < 2; ++i) {
-        const uint32_t a = psx_mod_read_word(VIEWS + 4u * (uint32_t)i);
+    for (int i = 0; i < tj_players(); ++i) {
+        const uint32_t a = tj_actor(i);
         if (!a) continue;
         const int fresh = s_lift[i].obj != a;
         s_lift[i].obj = a;
@@ -2295,10 +2945,10 @@ static void lifts_frame(void) {
 static struct { int on, flat, world, slot; float h, gx, gz; } s_raise;
 /* how much the matrix of someone's hand (actor + 592 + 32 * view) was raised
  * when it was drawn in its own view */
-static int32_t s_hand[2][3];
+static int32_t s_hand[4][3];
 
 static Lift* lift_of(uint32_t o, int make) {
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < tj_players(); ++i)
         if (s_lift[i].obj == o) return &s_lift[i];
     if (!is_loose(o)) return NULL;
     if (!make) {
@@ -2315,8 +2965,8 @@ static int slope_pos_filter(struct CPUState* cpu, uint32_t address) {
     s_raise.on = 0;
     s_raise.slot = -1;
     const uint32_t o = cpu->gpr[4];
-    for (int i = 0; i < 2; ++i)
-        if (i == s_view && o == psx_mod_read_word(VIEWS + 4u * (uint32_t)i)) {
+    for (int i = 0; i < tj_players(); ++i)
+        if (i == s_view + 2 * g_tj_pass && o == tj_actor(i)) {
             s_raise.slot = i;
             memset(s_hand[i], 0, sizeof s_hand[i]);
         }
@@ -2372,11 +3022,11 @@ static int slope_trans_filter(struct CPUState* cpu, uint32_t address) {
  * object's own height (obj_lift) starts from the actor's. */
 static int release_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
-    for (int i = 0; i < 2; ++i) {
-        const uint32_t who = psx_mod_read_word(VIEWS + 4u * (uint32_t)i);
+    for (int i = 0; i < tj_players(); ++i) {
+        const uint32_t who = tj_actor(i);
         if (!who || who != cpu->gpr[4]) continue;
         for (uint32_t r = 0; r < 3u; ++r) {
-            const uint32_t m = who + 612u + 32u * (uint32_t)i + 4u * r;
+            const uint32_t m = who + 612u + 32u * (uint32_t)(i & 1) + 4u * r;
             psx_mod_write_word(m, (uint32_t)((int32_t)psx_mod_read_word(m) + s_hand[i][r]));
             s_hand[i][r] = 0;
         }
@@ -2399,7 +3049,9 @@ static int release_filter(struct CPUState* cpu, uint32_t address) {
 #define SHADOW_OT  0x8006B6B0u
 #define SPRITES    0x8006B0F0u   /* their frames; the shadow's at +2128 */
 static int shadow_filter(struct CPUState* cpu, uint32_t address) {
+    if (s_on) view_columns();
     (void)address;
+    if (tj_shadow_hidden(cpu->gpr[4])) return 1;
     if (!s_npieces || !s_on || !psx_mod_native_supported()) return 0;
     const uint32_t o = psx_mod_read_word(cpu->gpr[4] + 240u);
     const uint32_t view = psx_mod_read_word(VIEWS + 4u * (uint32_t)s_view);
@@ -2456,29 +3108,47 @@ static int contact_filter(struct CPUState* cpu, uint32_t address) {
         cpu->gpr[2] = 0;
         return 1;
     }
-    if (!s_nsurfs) return 0;
+    const int near = tj_blow_near(cpu->gpr[4], cpu->gpr[5]);
+    if (near) cpu->gpr[2] = 1;
+    if (!s_nsurfs) return near;
     const Lift* a = lift_of(cpu->gpr[4], 0);
     const Lift* b = lift_of(cpu->gpr[5], 0);
-    if (!a || !b) return 0;
+    if (!a || !b) return near;
     /* the game's test is flat: what flies far over a head does not touch it */
-    const float ya = is_loose(a->obj) && a->obj != s_lift[0].obj && a->obj != s_lift[1].obj ? a->h - (float)obj_y(a->obj) : a->h;
-    const float yb = is_loose(b->obj) && b->obj != s_lift[0].obj && b->obj != s_lift[1].obj ? b->h - (float)obj_y(b->obj) : b->h;
-    if (fabsf(a->h - b->h) < 90.0f && fabsf(ya - yb) < 260.0f) return 0;
+    const float ya = is_loose(a->obj) && tj_actor_slot(a->obj) < 0 ? a->h - (float)obj_y(a->obj) : a->h;
+    const float yb = is_loose(b->obj) && tj_actor_slot(b->obj) < 0 ? b->h - (float)obj_y(b->obj) : b->h;
+    if (fabsf(a->h - b->h) < 90.0f && fabsf(ya - yb) < 260.0f) return near;
     cpu->gpr[2] = 0;
     return 1;
 }
 
+/* The camera's limits are this screen's (its width): only what is drawn sees
+ * them. The game goes on with its own camera (it follows from where it was),
+ * so the game is the same whatever the screen -- online, each PC its own. */
+typedef struct { int on; uint16_t logic, shown; uint32_t hand[4]; } CamKeep;
+/* Drawing leaves each character's matrix as that view's camera sees it (+592, 32
+ * bytes a view), and the game takes from it where a thing let go or thrown
+ * starts (0x8004C80C), its own camera put back: so the matrix goes back too. */
+#define ACTOR_SEEN_X(who, view) ((who) + 612u + 32u * (view))
+#define NOT_DRAWN 0x7FFF7FFFu
+/* a camera's x in that matrix: the picture is 512 wide for a 320 screen, and
+ * 0x80040DC8 stretches it so, with this rounding */
+static int32_t cam_seen_x(int16_t x) {
+    return psx_mod_read_half(0x800653E8u) == 512u ? (int32_t)x * 512 / 320 : x;
+}
+static CamKeep s_cam_keep[2];
+
 static int camera_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     hit_restore();
-    if (!s_nwalls && !s_nsurfs) return 0;
+    const int own = s_nwalls || s_nsurfs;               /* walls or floors of pieces in the level */
     const int idx = (int16_t)(cpu->gpr[4] & 0xFFFFu);
     if (idx == 0 || idx == 1) s_view = idx;
     /* once a frame, after the game moved everyone and before anything is
      * drawn: the characters out of the walls */
-    if (idx == 0)
-        for (int i = 0; i < 2; ++i) pieces_collide(cpu, psx_mod_read_word(VIEWS + 4u * (uint32_t)i), i);
-    if (idx == 0 && (cpu->gpr[31] & 0x1FFFFFFFu) == 0x00040D94u) lifts_frame();   /* the camera's own call: once a frame */
+    if (own && idx == 0 && !g_tj_pass)
+        for (int i = 0; i < tj_players(); ++i) pieces_collide(cpu, tj_actor(i), i);
+    if (own && idx == 0 && !g_tj_pass && (cpu->gpr[31] & 0x1FFFFFFFu) == 0x00040D94u) lifts_frame();   /* the camera's own call: once a frame */
     if (idx < 0 || idx > 1) return 0;
     const uint32_t view = psx_mod_read_word(VIEWS + 4u * (uint32_t)idx);
     if (!view) return 0;
@@ -2490,13 +3160,13 @@ static int camera_filter(struct CPUState* cpu, uint32_t address) {
     if (w < 13) return 0;                               /* the game centres small rooms */
     const float hw = (float)((w * 87) >> 1), hd = (float)((d * 87) >> 1);
     /* the margin is for 4:3; a wider screen sees more */
-    const float xs = g_tj_cam_xs > 0.0f ? g_tj_cam_xs : psx_mod_gte_x_scale();   /* online: the widest screen's */
-    const float m = (float)cam_margin(d) / (xs > 0.05f ? xs : 1.0f);
+    const float xs = psx_mod_gte_x_scale();
+    const float wide = 1.0f + (float)psx_mod_widescreen_x_margin() / 256.0f;     /* (native wide does not squeeze: xs is 1) */
+    const float m = (float)cam_margin(d) * wide / (xs > 0.05f ? xs : 1.0f) * tj_view_share();
     const uint32_t cam = CAMERAS + 32u * (uint32_t)idx;
     const float zc = -(float)(int16_t)psx_mod_read_half(cam + 12u);  /* the camera's depth */
     const float ax = (float)(int16_t)psx_mod_read_half(view), az = (float)(int16_t)psx_mod_read_half(view + 4u);
-    float lo = -hw + m, hi = hw - m;                    /* the camera's x range (world) */
-    int any = 0;
+    float lo = -hw + m, hi = hw - m;                    /* the camera's x range (world): no black past the end walls */
     for (int k = 0; k < s_nwalls; ++k) {
         const Wall* wl = &s_walls[k];
         int right;
@@ -2511,12 +3181,44 @@ static int camera_filter(struct CPUState* cpu, uint32_t address) {
             if (right) hi = fminf(hi, px - wl->half - see);
             else lo = fmaxf(lo, px + wl->half + see);
         }
-        any = 1;
     }
-    if (!any) return 0;
     const float cx = -(float)(int16_t)psx_mod_read_half(cam + 8u);
     float nx = lo > hi ? 0.5f * (lo + hi) : fminf(fmaxf(cx, lo), hi);
-    if (fabsf(nx - cx) >= 0.5f) psx_mod_write_half(cam + 8u, (uint16_t)(int16_t)lrintf(-nx));
+    if (fabsf(nx - cx) >= 0.5f) {
+        CamKeep* k = &s_cam_keep[idx];
+        if (!k->on) { k->on = 1; k->logic = psx_mod_read_half(cam + 8u);
+            for (int i = 0; i < tj_players(); ++i) {
+                const uint32_t at = ACTOR_SEEN_X(tj_actor(i), (uint32_t)idx);
+                k->hand[i] = psx_mod_read_word(at);
+                psx_mod_write_word(at, NOT_DRAWN);
+            }
+        }
+        k->shown = (uint16_t)(int16_t)lrintf(-nx);
+        psx_mod_write_half(cam + 8u, k->shown);
+    }
+    return 0;
+}
+
+/* the game's own camera again, once the views are drawn (and before the
+ * camera follows its character, should the end of the drawing be skipped) */
+static void cam_keep_back(void) {
+    for (uint32_t i = 0; i < 2u; ++i) {
+        CamKeep* k = &s_cam_keep[i];
+        if (!k->on) continue;
+        k->on = 0;
+        const uint32_t a = CAMERAS + 32u * i + 8u;
+        const int32_t by = cam_seen_x((int16_t)k->logic) - cam_seen_x((int16_t)k->shown);
+        if (psx_mod_read_half(a) == k->shown) psx_mod_write_half(a, k->logic);
+        for (int p = 0; p < tj_players(); ++p) {
+            const uint32_t at = ACTOR_SEEN_X(tj_actor(p), i), v = psx_mod_read_word(at);
+            psx_mod_write_word(at, v == NOT_DRAWN ? k->hand[p] : v + (uint32_t)by);
+        }
+    }
+}
+void tj_native_cam_back(void) { cam_keep_back(); }
+static int cam_back_filter(struct CPUState* cpu, uint32_t address) {
+    (void)cpu; (void)address;
+    cam_keep_back();
     return 0;
 }
 
@@ -2537,7 +3239,7 @@ static int camera_filter(struct CPUState* cpu, uint32_t address) {
 #define FLOOR_COLORS  0x8006619Cu
 #define PORTAL_HALF   130.0f
 #define PORTAL_UP     420.0f
-#define PORTAL_Z      20000.0f      /* behind all of the room itself */
+#define PORTAL_Z      0.0f          /* (the far half of the depth range keeps it behind the room itself: PSX_MOD_NATIVE_BEHIND) */
 #define MAX_PORTALS   12
 
 typedef struct { float x, y, z, u, v, c[3]; } PV;
@@ -2548,11 +3250,15 @@ typedef struct {
     float n[3], d;                  /* its wall: beyond is n.p > d */
     float c, s, t[3];               /* next room -> this room */
 } Portal;
-typedef struct { uint32_t sect; int n; Portal p[MAX_PORTALS]; } PortalRoom;
+typedef struct { uint32_t sect, sig; int n; Portal p[MAX_PORTALS]; } PortalRoom;
 static PortalRoom s_portal[32];
 #define MAX_DEPTH 3               /* doorways behind one another */
-typedef struct { int n; float pl[5 * MAX_DEPTH + 1][4]; } Cone;  /* 4 sight planes, the wall, near; then the doorways before it */
+typedef struct { int n; float pl[6 * MAX_DEPTH + 2][4]; } Cone;  /* 4 sight planes, the wall, near; then the doorways before it */
 static Cone s_cut[MAX_PORTALS];
+/* past the front end of the doorway's wall (the room is open there) the
+ * stage set behind it would show round the corner: what of it is on the
+ * plane's near side (>= 0) is kept; [3] = 1e30 when the wall has no such end */
+static float s_cut_end[MAX_PORTALS][4];
 static uint32_t s_words[16000];
 static int s_nwords;
 
@@ -2621,6 +3327,25 @@ static int door_gap(uint32_t sect, int axis, float at, float mid, float up, floa
     return 1;
 }
 
+/* how far the shell's wall in a plane (axis 0: x = at, 2: z = at) goes along it */
+static int wall_span(uint32_t sect, int axis, float at, float* lo, float* hi) {
+    const uint32_t model = slot_model(psx_mod_read_half(sect + 8u));
+    if (!model) return 0;
+    const uint32_t vs = model + psx_mod_read_word(model + 4u);
+    const int nv = (int16_t)psx_mod_read_half(vs + 4u);
+    const float ox = (float)(int16_t)psx_mod_read_half(sect + 10u), oz = (float)(int16_t)psx_mod_read_half(sect + 14u);
+    *lo = 1e9f; *hi = -1e9f;
+    for (int i = 0; i < nv && i < 4096; ++i) {
+        const uint32_t e = vs + 8u + 8u * (uint32_t)i;
+        const float x = (float)(int16_t)psx_mod_read_half(e) + ox, z = (float)(int16_t)psx_mod_read_half(e + 4u) + oz;
+        if (fabsf((axis ? z : x) - at) > 20.0f) continue;
+        const float u = axis ? x : z;
+        if (u < *lo) *lo = u;
+        if (u > *hi) *hi = u;
+    }
+    return *lo < *hi;
+}
+
 /* does the shell have a painted set behind the doorway? (rooms made in the
  * editor have none) */
 static int stage_set(uint32_t sect, const float* n, float at, float mid) {
@@ -2637,12 +3362,24 @@ static int stage_set(uint32_t sect, const float* n, float at, float mid) {
     return 0;
 }
 
+/* what a room's doorways were worked out from: a level loaded again (from
+ * the menu, say) puts other rooms at the same addresses */
+static uint32_t portal_sig(uint32_t sect) {
+    return psx_mod_read_word(sect) ^ psx_mod_read_word(sect + 4u) * 31u ^ slot_model(psx_mod_read_half(sect + 8u)) * 7u ^
+           psx_mod_read_word(LEVEL_ROOMS) * 131u ^ (uint32_t)level_room_count() * 977u;
+}
 static const PortalRoom* portals_of(uint32_t sect) {
+    const uint32_t sig = portal_sig(sect);
     for (int i = 0; i < s_portal_rooms; ++i)
-        if (s_portal[i].sect == sect) return &s_portal[i];
+        if (s_portal[i].sect == sect) {
+            if (s_portal[i].sig == sig) return &s_portal[i];
+            s_portal_rooms = 0;                     /* all of them again */
+            break;
+        }
     if (s_portal_rooms >= 32) s_portal_rooms = 0;
     PortalRoom* pr = &s_portal[s_portal_rooms++];
     pr->sect = sect;
+    pr->sig = sig;
     pr->n = 0;
     static Door mine[64];
     static const float out[4] = {180, 0, 270, 90};      /* walls F B L R: the way out, degrees from +z */
@@ -2690,9 +3427,30 @@ static const PortalRoom* portals_of(uint32_t sect) {
         if (!door_gap(sect, nz != 0 ? 2 : 0, nz != 0 ? az : ax, mid, ha, &lo, &hi)) continue;
         if (lo <= mid - 3.0f * PORTAL_HALF) lo = mid - PORTAL_HALF;       /* no edge found */
         if (hi >= mid + 3.0f * PORTAL_HALF) hi = mid + PORTAL_HALF;
+        {   /* The doorway's opening is not always at the middle of its cells, nor
+             * the same way in both rooms (up to 35 off): the openings must meet,
+             * or the next room's jamb stands off the wall with a slit beside it. */
+            const float bnz = b->wall == 1 ? 1.0f : b->wall == 0 ? -1.0f : 0;
+            const float bmid = bnz != 0 ? bx : bz;
+            float blo = bmid - 3.0f * PORTAL_HALF, bhi = bmid + 3.0f * PORTAL_HALF;
+            if (hi - lo < 2.0f * PORTAL_HALF + 100.0f &&
+                door_gap(p->dest, bnz != 0 ? 2 : 0, bnz != 0 ? bz : bx, bmid, hb, &blo, &bhi) &&
+                bhi - blo < 2.0f * PORTAL_HALF + 100.0f) {
+                const float pbx = bnz != 0 ? 0.5f * (blo + bhi) : bx, pbz = bnz != 0 ? bz : 0.5f * (blo + bhi);
+                const float mx = pbx * p->c + pbz * p->s + p->t[0], mz = -pbx * p->s + pbz * p->c + p->t[2];
+                const float shift = 0.5f * (lo + hi) - (nz != 0 ? mx : mz);
+                if (fabsf(shift) < 80.0f) p->t[nz != 0 ? 0 : 2] += shift;
+            }
+        }
+        /* not beyond the end of the wall: past it the room is open, and the
+         * margin would show the next room round the corner */
+        float wlo, whi;
+        const int span = wall_span(sect, nz != 0 ? 2 : 0, nz != 0 ? az : ax, &wlo, &whi);
         for (int k = 0; k < 4; ++k) {                   /* round the doorway */
             float w = k == 1 || k == 2 ? hi + 40.0f : lo - 40.0f;    /* the wall covers the margin */
             if (nz == 0 && w < -(float)g.hd) w = -(float)g.hd;
+            if (span && w < wlo) w = wlo;
+            if (span && w > whi) w = whi;
             p->q[k][0] = (nz != 0 ? w : ax) + nx;
             p->q[k][1] = -ha - (k < 2 ? PORTAL_UP : -14.0f);
             p->q[k][2] = (nz != 0 ? az : w) + nz;
@@ -2792,6 +3550,7 @@ static void queue_pv(const PV* v, int n, const Cam* k, const PSXModNativePoly* t
         put_pv(&p.v[1], &v[i], k);
         if (four) { put_pv(&p.v[2], &v[i + 2], k); put_pv(&p.v[3], &v[i + 1], k); }
         else put_pv(&p.v[2], &v[i + 1], k);
+        if (off_view(&p)) continue;
         const uint32_t w = psx_mod_native_poly(&p);
         if (w) s_words[s_nwords++] = w;
     }
@@ -2924,8 +3683,15 @@ static uint32_t shell_poly(uint32_t prim, uint32_t entry, const PSXModNativePoly
     const int parts = face_pv(vi, n, uv, col, part);
     for (int q = 0; q < parts; ++q) {
         const int count = cut_out(s_cut, s_ncuts, cut, part[q], n, list, len);
-        for (int l = 0; l < count; ++l)
+        for (int l = 0; l < count; ++l) {
+            PV b[16];
+            for (int i = 0; i < s_ncuts && len[l] >= 3; ++i) {
+                if (!(cut >> i & 1) || s_cut_end[i][3] > 1e29f) continue;
+                len[l] = clip_pv(list[l], len[l], s_cut_end[i], 1.0f, b);
+                memcpy(list[l], b, sizeof(PV) * (size_t)len[l]);
+            }
             if (len[l] >= 3) queue_pv(list[l], len[l], &s_shell_cam, tmpl);
+        }
     }
     return flush_words(prim, entry);
 }
@@ -2933,6 +3699,7 @@ static uint32_t shell_poly(uint32_t prim, uint32_t entry, const PSXModNativePoly
 static int64_t s_shell_r[9];
 static void shell_begin(struct CPUState* cpu, uint32_t model) {
     s_ncuts = 0;
+    s_bd_on[0] = s_bd_on[1] = 0;
     const int rooms = level_room_count();
     for (int i = 0; i < rooms; ++i) {
         const uint32_t sect = level_room(i);
@@ -2943,24 +3710,117 @@ static void shell_begin(struct CPUState* cpu, uint32_t model) {
         const float off[3] = {(float)(int16_t)psx_mod_read_half(sect + 10u), (float)(int16_t)psx_mod_read_half(sect + 12u),
                               (float)(int16_t)psx_mod_read_half(sect + 14u)};
         const PortalRoom* pr = portals_of(sect);
-        for (int k = 0; k < pr->n; ++k)
-            if (cone_of(&pr->p[k], &s_shell_cam, off, &s_cut[s_ncuts])) ++s_ncuts;
+        for (int k = 0; k < pr->n; ++k) {
+            const Portal* pp = &pr->p[k];
+            if (!cone_of(pp, &s_shell_cam, off, &s_cut[s_ncuts])) continue;
+            float* e = s_cut_end[s_ncuts];
+            e[3] = 1e30f;
+            float wlo, whi;
+            if (pp->n[0] != 0 && wall_span(sect, 0, pp->q[0][0] - pp->n[0], &wlo, &whi)) {
+                /* the wall's front end, a vertical line, and the doorway's middle, in the camera's space */
+                float a[2][3], mid[3] = {0, 0, 0};
+                for (int j = 0; j < 2; ++j) {
+                    const float w[3] = {pp->q[0][0] - pp->n[0] - off[0], (j ? -400.0f : 0.0f) - off[1], wlo - off[2]};
+                    for (int x = 0; x < 3; ++x) {
+                        a[j][x] = (float)(x == 0 ? s_shell_cam.tx : x == 1 ? s_shell_cam.ty : s_shell_cam.tz);
+                        for (int y = 0; y < 3; ++y) a[j][x] += (float)s_shell_r[3 * x + y] * w[y] / 4096.0f;
+                    }
+                }
+                for (int i2 = 0; i2 < 4; ++i2)
+                    for (int x = 0; x < 3; ++x) {
+                        float v = (float)(x == 0 ? s_shell_cam.tx : x == 1 ? s_shell_cam.ty : s_shell_cam.tz);
+                        for (int y = 0; y < 3; ++y) v += (float)s_shell_r[3 * x + y] * (pp->q[i2][y] - off[y]) / 4096.0f;
+                        mid[x] += 0.25f * v;
+                    }
+                float nn[3] = {a[0][1] * a[1][2] - a[0][2] * a[1][1], a[0][2] * a[1][0] - a[0][0] * a[1][2], a[0][0] * a[1][1] - a[0][1] * a[1][0]};
+                const float sd = nn[0] * mid[0] + nn[1] * mid[1] + nn[2] * mid[2];
+                if (sd != 0) {
+                    for (int x = 0; x < 3; ++x) e[x] = sd < 0 ? -nn[x] : nn[x];
+                    e[3] = 0;
+                }
+            }
+            ++s_ncuts;
+        }
+        /* each side wall's front end: scenery out past the wall shows only
+         * on this side of the line through it (else a wide picture sees it
+         * beside the room, the lawn out past the laundry's window) */
+        Grid g;
+        if (grid_at(sect, &g)) {
+            const uint32_t vs = model + psx_mod_read_word(model + 4u);
+            const int nv = (int16_t)psx_mod_read_half(vs + 4u);
+            for (int side = 0; side < 2 && nv > 0 && nv <= 4096; ++side) {
+                const float X = (side ? (float)g.hw : -(float)g.hw) - off[0];
+                float zf, xo, ys, xl, zfs[2];
+                if (!side_front(model, X, &zf, &xo, &ys, &xl, zfs)) continue;
+                zf = zfs[0];
+                const float in[3] = {-off[0], -100.0f, zf + 200.0f};
+                if (front_plane(&s_shell_cam, xo, zf, in, s_bd_pl[side])) {
+                    s_bd_on[side] = 1;
+                    s_bd_x[side] = X + (side ? 30.0f : -30.0f);
+                }
+            }
+        }
         return;
     }
 }
 
+static uint32_t backdrop_poly(uint32_t prim, uint32_t entry, const PSXModNativePoly* tmpl, const int* vi,
+                              const uint16_t* uv, const uint32_t* col) {
+    const int n = tmpl->nverts;
+    for (int side = 0; side < 2; ++side) {
+        if (!s_bd_on[side]) continue;
+        int beyond = 1;
+        for (int k = 0; k < n && beyond; ++k)
+            beyond = side ? s_mx[vi[k]] > s_bd_x[side] : s_mx[vi[k]] < s_bd_x[side];
+        if (!beyond) continue;
+        PV part[9][4], b[16];
+        s_nwords = 0;
+        const int parts = face_pv(vi, n, uv, col, part);
+        for (int q = 0; q < parts; ++q) {
+            const int m = clip_pv(part[q], n, s_bd_pl[side], 1.0f, b);
+            if (m >= 3) queue_pv(b, m, &s_shell_cam, tmpl);
+        }
+        return s_nwords ? flush_words(prim, entry) : prim;   /* nothing left: drawn (as nothing) */
+    }
+    return 0;
+}
+
 /* one model of the next room (shell 2: only the faces deeper than `deep`); m: model -> view (3 x 3, then the position) */
+/* Faces left out of a room seen through a doorway (the room itself keeps
+ * them): a model (counts), section, face. */
+typedef struct { int nv, n0, n1, sec, face, last; } PreviewHide;
+static const PreviewHide k_pv_hide[] = {
+    /* the garden: a lone flat triangle at knee height out past the lawn's
+     * left end, a ledge's top; from the kitchen it lies across the doorway
+     * as a pale line in front of the pot */
+    {207, 178, 31, 0, 82, 82},
+    {141, 105, 29, 0, 96, 96},   /* the same ledge in the other garden (GARDEN04) */
+};
+static int preview_hidden(int nv, uint32_t model, int sec, int face) {
+    for (size_t a = 0; a < sizeof k_pv_hide / sizeof k_pv_hide[0]; ++a) {
+        const PreviewHide* h = &k_pv_hide[a];
+        if (nv != h->nv || sec != h->sec || face < h->face || face > h->last) continue;
+        if ((int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 12u) + 4u) == h->n0 &&
+            (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 16u) + 4u) == h->n1) return 1;
+    }
+    return 0;
+}
 static void portal_model(uint32_t model, const float* m, const Cone* cone, const Cam* cam, int shell, float back,
                          const Cone* cuts, int ncuts, float deep) {
     const uint32_t vs = model + psx_mod_read_word(model + 4u);
     int32_t nv = (int16_t)psx_mod_read_half(vs + 4u);
     if (nv < 0) nv = 0;
     if (nv > MAX_VERTS) nv = MAX_VERTS;
+    int dx;
+    const int dz = model_shift(model, nv, &dx);
     float ylo = 1e9f, yhi = -1e9f;
     for (int32_t i = 0; i < nv; ++i) {
         const uint32_t e = vs + 8u + 8u * (uint32_t)i;
-        const float x = (float)(int16_t)psx_mod_read_half(e), y = (float)(int16_t)psx_mod_read_half(e + 2u),
-                    z = (float)(int16_t)psx_mod_read_half(e + 4u);
+        int64_t ix = (int16_t)psx_mod_read_half(e), iy = (int16_t)psx_mod_read_half(e + 2u),
+                iz = (int16_t)psx_mod_read_half(e + 4u);
+        ix += dx;
+        iz += dz;
+        const float x = (float)ix, y = (float)iy, z = (float)iz;
         s_v[i].vx = m[0] * x + m[1] * y + m[2] * z + m[9];
         s_v[i].vy = m[3] * x + m[4] * y + m[5] * z + m[10];
         s_v[i].z = m[6] * x + m[7] * y + m[8] * z + m[11];
@@ -2969,12 +3829,17 @@ static void portal_model(uint32_t model, const float* m, const Cone* cone, const
     }
     const float layer = PORTAL_Z + back + (shell ? 600.0f : yhi - ylo <= 6.0f ? 5000.0f : 0.0f);
     const uint32_t colors = model + 8u + psx_mod_read_word(model + 28u);
+    int lay_base[4];
+    s_last_layers = NULL;
+    const uint8_t* lay = layered_faces(model, vs, nv, lay_base);
+    const uint16_t (*uvfix)[5] = s_last_layers && lay ? (const uint16_t(*)[5])s_last_layers->uv : NULL;
     for (int sec = 0; sec < 4; ++sec) {
         const int quad = sec & 1, shaded = sec >> 1, nvx = quad ? 4 : 3;
         const uint32_t s = model + psx_mod_read_word(model + 12u + 4u * (uint32_t)sec);
         const int32_t n = (int16_t)psx_mod_read_half(s + 4u);
         for (int32_t f = 0; f < n; ++f) {
             const uint32_t e = s + 8u + (quad ? 20u : 16u) * (uint32_t)f;
+            if (preview_hidden(nv, model, sec, f)) continue;
             int vi[4], ok = 1;
             for (int k = 0; k < nvx; ++k) {
                 vi[k] = psx_mod_read_half(e + 2u * (uint32_t)k) >> 3;
@@ -3004,16 +3869,23 @@ static void portal_model(uint32_t model, const float* m, const Cone* cone, const
             uint16_t uv[4] = {(uint16_t)w8, (uint16_t)w12, 0, 0};
             if (quad) { uv[2] = psx_mod_read_half(e + 16u); uv[3] = psx_mod_read_half(e + 18u); }
             else uv[2] = psx_mod_read_half(e + 6u);
+            uint32_t w8c = w8;
+            if (uvfix && uvfix[lay_base[sec] + f][4]) {
+                for (int k = 0; k < nvx; ++k) uv[k] = uvfix[lay_base[sec] + f][k];
+                w8c = (w8 & 0xFFFFu) | (uint32_t)uvfix[lay_base[sec] + f][4] << 16;
+            }
+            solid_speck(uv, nvx);
             uint32_t col[4];
             if (shaded) for (int k = 0; k < nvx; ++k) col[k] = psx_mod_read_word(colors + 4u * (uint32_t)vi[k]);
             PSXModNativePoly p;
             memset(&p, 0, sizeof p);
             p.code = !quad && !shaded ? (uint8_t)(w12 >> 24) : quad ? (shaded ? 0x3C : 0x2C) : 0x34;
-            p.clut = (uint16_t)(w8 >> 16);
+            p.clut = (uint16_t)(w8c >> 16);
             p.tpage = (uint16_t)(w12 >> 16);
-            p.flags = PSX_MOD_NATIVE_ORDERED;
+            /* as in the room itself: the ordering table only for faces laid on others */
+            p.flags = (!lay || lay[lay_base[sec] + f] ? PSX_MOD_NATIVE_ORDERED : PSX_MOD_NATIVE_EXACT) | PSX_MOD_NATIVE_BEHIND;
             p.zorder = layer + zz;
-            p.zbias = layer;
+            p.zbias = p.flags & PSX_MOD_NATIVE_EXACT ? 0.0f : layer;   /* true depth: nothing to lean on */
             PV part[9][4];
             const int parts = face_pv(vi, nvx, uv, shaded ? col : NULL, part);
             const int cut = shell && ncuts ? face_cuts(cuts, ncuts, vi, nvx) : 0;
@@ -3025,6 +3897,37 @@ static void portal_model(uint32_t model, const float* m, const Cone* cone, const
                 for (int l = 0; l < count; ++l) if (len[l] >= 3) queue_in_cone(list[l], len[l], cone, cam, &p);
             }
         }
+    }
+    /* the sides a model lacks (k_own), as in the room itself */
+    if (nv + 4 > MAX_VERTS || shell == 2) return;
+    const int n0 = (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 12u) + 4u);
+    const int n1 = (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 16u) + 4u);
+    for (size_t q = 0; q < sizeof k_own / sizeof k_own[0]; ++q) {
+        const OwnFace* o = &k_own[q];
+        if (nv != o->nv || n0 != o->n0 || n1 != o->n1) continue;
+        const int vi[4] = {nv, nv + 1, nv + 2, nv + 3};
+        float zz = 0;
+        for (int k = 0; k < 4; ++k) {
+            const float x = o->at[k][0], y = o->at[k][1], z = o->at[k][2];
+            Vtx* v = &s_v[nv + k];
+            v->vx = m[0] * x + m[1] * y + m[2] * z + m[9];
+            v->vy = m[3] * x + m[4] * y + m[5] * z + m[10];
+            v->z = m[6] * x + m[7] * y + m[8] * z + m[11];
+            zz += v->z / 4.0f;
+        }
+        const Vtx *a = &s_v[nv], *b = a + 1, *c = a + 2;
+        if (a->vx * (b->vy * c->z - b->z * c->vy) - a->vy * (b->vx * c->z - b->z * c->vx) +
+            a->z * (b->vx * c->vy - b->vy * c->vx) >= 0) continue;
+        PSXModNativePoly p;
+        memset(&p, 0, sizeof p);
+        p.code = 0x2C;
+        p.clut = o->clut;
+        p.tpage = o->tpage;
+        p.flags = PSX_MOD_NATIVE_EXACT | PSX_MOD_NATIVE_BEHIND;
+        p.zorder = layer + zz;
+        PV part[9][4];
+        const int parts = face_pv(vi, 4, o->uv, NULL, part);
+        for (int i = 0; i < parts; ++i) queue_in_cone(part[i], 4, cone, cam, &p);
     }
 }
 
@@ -3044,6 +3947,33 @@ static void portal_matrix(const Portal* p, const Cam* cam, float c, float s, flo
     }
 }
 
+/* The kitchen cooker's oven door is not furniture of the level: the game
+ * makes it (it drops open) when the kitchen comes alive, 295 right, 23 up and
+ * 65 forward of the cooker. A doorway into an empty kitchen shows the level's
+ * furniture, so the door is added here. The door model: the one the shift
+ * table knows, looked up among the level's models. */
+static uint32_t cooker_door(uint32_t model) {
+    const uint32_t vs = model + psx_mod_read_word(model + 4u);
+    if ((int16_t)psx_mod_read_half(vs + 4u) != 225 ||
+        (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 12u) + 4u) != 136 ||
+        (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 16u) + 4u) != 33) return 0;
+    static uint32_t s_door;
+    if (s_door && model_shift(s_door, (int16_t)psx_mod_read_half(s_door + psx_mod_read_word(s_door + 4u) + 4u), NULL)) return s_door;
+    s_door = 0;
+    static const uint32_t tabs[2] = {SLOT_TAB_BIG, SLOT_TAB_ORIG};
+    for (int t = 0; t < 2 && !s_door; ++t)
+        for (uint32_t slot = 0; slot < (t ? 512u : (uint32_t)tj_level_slots) && !s_door; ++slot) {
+            const uint32_t d = psx_mod_read_word(tabs[t] + 8u * slot + 4u);
+            if (d < 0x80000000u || d >= 0x807FF000u || d == model) continue;
+            const uint32_t dvs = d + psx_mod_read_word(d + 4u);
+            if (dvs < 0x80000000u || dvs >= 0x807FF000u) continue;
+            if (model_shift(d, (int16_t)psx_mod_read_half(dvs + 4u), NULL)) s_door = d;
+        }
+    return s_door;
+}
+
+#define FLOOR_SINK 3.0f    /* the floor seen through a doorway lies this far under the things on it */
+#define FLOOR_TUCK 12.0f   /* world units the floor goes on under the walls */
 static void portal_floor(const Portal* p, const Cone* cone, const Cam* cam, float back) {
     Grid g;
     if (!grid_at(p->dest, &g)) return;
@@ -3064,11 +3994,26 @@ static void portal_floor(const Portal* p, const Cone* cone, const Cam* cam, floa
             w = tile_word(p->kind, c, r, w);
             PV v[4];
             for (int k = 0; k < 4; ++k) {
-                const float x = (float)((c + ring[k][0]) * 87 - g.hw), z = (float)((r + ring[k][1]) * 87 - g.hd);
-                v[k] = (PV){m[0] * x + m[2] * z + m[9], m[3] * x + m[5] * z + m[10], m[6] * x + m[8] * z + m[11], 0, 0,
+                float x = (float)((c + ring[k][0]) * 87 - g.hw), z = (float)((r + ring[k][1]) * 87 - g.hd);
+                /* on under the back and side walls, as in the room itself:
+                 * else a hair of what is behind shows along their foot */
+                if (c + ring[k][0] == 0) x -= FLOOR_TUCK;
+                if (c + ring[k][0] == g.w) x += FLOOR_TUCK;
+                if (r + ring[k][1] == g.d) z += FLOOR_TUCK;
+                if (r + ring[k][1] == 0) z -= FLOOR_TUCK;
+                /* a hair under its true height: drawn at true depth, it would
+                 * fight the door sills and rugs lying on it (and hide them) */
+                const float y = FLOOR_SINK;
+                v[k] = (PV){m[0] * x + m[1] * y + m[2] * z + m[9], m[3] * x + m[4] * y + m[5] * z + m[10],
+                            m[6] * x + m[7] * y + m[8] * z + m[11], 0, 0,
                             {(float)(w & 0xFF), (float)(w >> 8 & 0xFF), (float)(w >> 16 & 0xFF)}};
             }
             poly.zorder = PORTAL_Z + back + 12000.0f;
+            /* at its true depth, as the room's own floor hides what lies
+             * under it: the kitchen's cellar stairs go down past its edge,
+             * and their walls and landing, drawn after it, came out over it
+             * as white and brown bands */
+            poly.flags = PSX_MOD_NATIVE_EXACT | PSX_MOD_NATIVE_BEHIND;
             queue_in_cone(v, 4, cone, cam, &poly);
         }
 }
@@ -3134,24 +4079,39 @@ static void draw_behind(struct CPUState* cpu, const Portal* p, const Cone* cone,
      * (from outside, where a front door is looked through, it does not show) */
     const uint32_t shell = slot_model(psx_mod_read_half(p->dest + 8u));
     Grid pg;
-    if (shell && grid_at(p->dest, &pg)) {
+    /* the doorway's middle in the next room: on its open front side (z low)
+     * the turned wall would stand in the doorway itself, and what of it faces
+     * this way (the tops of its skirting, its door's posts) hangs in the air */
+    float mx = 0, mz = 0;
+    for (int k = 0; k < 4; ++k) { mx += 0.25f * (p->q[k][0] - p->t[0]); mz += 0.25f * (p->q[k][2] - p->t[2]); }
+    const float dz_next = mx * p->s + mz * p->c;
+    if (shell && grid_at(p->dest, &pg) && dz_next > 60.0f - (float)pg.hd) {
         portal_matrix(p, cam, -1, 0, 0, 0, 0, m);
         portal_model(shell, m, cone, cam, 2, back + 300.0f, NULL, 0, (float)pg.hd - 45.0f);
     }
     const uint32_t live = room_of(cpu, (uint32_t)p->kind);
+    int drawn = 0;
     if (live) {                                     /* somebody is there: its furniture as it stands now */
         uint32_t o = psx_mod_read_word(live + 776u);
         for (int guard = 0; o >= 0x80000000u && guard < 512; ++guard, o = psx_mod_read_word(o + 180u)) {
             const uint32_t fn = psx_mod_read_word(o + 184u), model = psx_mod_read_word(o + 176u);
             const uint32_t how = psx_mod_read_byte(o + 236u);
             if (model < 0x80000000u || (fn != 0x8003F5D4u && fn != 0x8003F870u)) continue;
-            if (fn == 0x8003F5D4u && (how > 12u || psx_mod_read_word(OBJ_TYPES + 4u * how) != 0x8003F618u)) continue;
+            /* the kinds the game draws where they stand (0x8003F618: the
+             * shell; 0x8003F660: furniture, traps, weapons lying about);
+             * not one held in a hand (0x8003F69C) or not drawn */
+            const uint32_t kind_fn = how > 12u ? 0 : psx_mod_read_word(OBJ_TYPES + 4u * how);
+            if (fn == 0x8003F5D4u && kind_fn != 0x8003F618u && kind_fn != 0x8003F660u) continue;
             const float a = (float)(int16_t)psx_mod_read_half(o + 26u) * 3.14159265f / 2048.0f;
             portal_matrix(p, cam, cosf(a), sinf(a), (float)(int16_t)psx_mod_read_half(o), (float)(int16_t)psx_mod_read_half(o + 2u),
                           (float)(int16_t)psx_mod_read_half(o + 4u), m);
             portal_model(model, m, cone, cam, model == shell, back, cuts, ncuts, 0);
+            ++drawn;
         }
-    } else {
+    }
+    /* nobody there -- or the room is being set up or let go as one goes
+     * through a door (its list still empty): the level's own furniture */
+    if (!drawn) {
         const int n = psx_mod_read_byte(p->dest + 4u);
         for (int k = 0; k < n; ++k) {
             const uint32_t o = p->dest + 8u + 12u * (uint32_t)k, model = slot_model(psx_mod_read_half(o));
@@ -3160,6 +4120,14 @@ static void draw_behind(struct CPUState* cpu, const Portal* p, const Cone* cone,
             portal_matrix(p, cam, cosf(a), sinf(a), (float)(int16_t)psx_mod_read_half(o + 2u), (float)(int16_t)psx_mod_read_half(o + 4u),
                           (float)(int16_t)psx_mod_read_half(o + 6u), m);
             portal_model(model, m, cone, cam, k == 0, back, cuts, ncuts, 0);
+            const uint32_t door = cooker_door(model);
+            if (door) {                             /* the game adds it when the room comes alive */
+                const float c = cosf(a), sn = sinf(a), ox = 295.0f, oz = -65.0f;
+                portal_matrix(p, cam, c, sn, (float)(int16_t)psx_mod_read_half(o + 2u) + ox * c + oz * sn,
+                              (float)(int16_t)psx_mod_read_half(o + 4u) - 23.0f,
+                              (float)(int16_t)psx_mod_read_half(o + 6u) - ox * sn + oz * c, m);
+                portal_model(door, m, cone, cam, 0, back, cuts, ncuts, 0);
+            }
         }
     }
     portal_matrix(p, cam, 1, 0, 0, 0, 0, m);
@@ -3177,7 +4145,7 @@ static void draw_behind(struct CPUState* cpu, const Portal* p, const Cone* cone,
         t.code = 0x24;
         t.tpage = pc->tpage;
         t.clut = pc->clut;
-        t.flags = PSX_MOD_NATIVE_ORDERED;
+        t.flags = PSX_MOD_NATIVE_ORDERED | PSX_MOD_NATIVE_BEHIND;
         t.zorder = PORTAL_Z + back + 100.0f + (v[0].z + v[1].z + v[2].z) / 3.0f;
         queue_in_cone(v, 3, cone, cam, &t);
     }
@@ -3189,8 +4157,13 @@ static void portal_sky(const Portal* p, const Cone* cone, const Cam* cam) {
     PV v[4];
     for (int i = 0; i < 4; ++i) {
         float a[3] = {(float)cam->tx, (float)cam->ty, (float)cam->tz};
+        /* not down to the ground (as room_sky): under the doorway the next
+         * room's floor ends, and sky there showed as a pale line along its
+         * edge (the garden's door step, the foot of its fence) */
+        float q[3] = {p->q[i][0], p->q[i][1], p->q[i][2]};
+        if (i >= 2) q[1] -= 30.0f;
         for (int x = 0; x < 3; ++x)
-            for (int y = 0; y < 3; ++y) a[x] += (float)cam->r[3 * x + y] * p->q[i][y] / 4096.0f;
+            for (int y = 0; y < 3; ++y) a[x] += (float)cam->r[3 * x + y] * q[y] / 4096.0f;
         /* on the same sight lines, beyond the wall */
         v[i] = (PV){a[0] * 1.2f, a[1] * 1.2f, a[2] * 1.2f, 0, 0, {0, 0, 0}};
         static const float up[3] = {144, 168, 240}, low[3] = {208, 224, 248};
@@ -3199,9 +4172,218 @@ static void portal_sky(const Portal* p, const Cone* cone, const Cam* cam) {
     PSXModNativePoly s;
     memset(&s, 0, sizeof s);
     s.code = 0x38;
-    s.flags = PSX_MOD_NATIVE_ORDERED;
+    s.flags = PSX_MOD_NATIVE_ORDERED | PSX_MOD_NATIVE_BEHIND;
     s.zorder = PORTAL_Z + 30000.0f;
     queue_in_cone(v, 4, cone, cam, &s);
+}
+
+/* is there a board of ours (end_caps) on this model's wall at x? then the
+ * front reaches 71 further out */
+static float cap_out(uint32_t model, float x) {
+    const int nv = (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 4u) + 4u);
+    const int n0 = (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 12u) + 4u);
+    const int n1 = (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 16u) + 4u);
+    for (size_t a = 0; a < sizeof k_caps / sizeof k_caps[0]; ++a)
+        if (k_caps[a].nv == nv && k_caps[a].n0 == n0 && k_caps[a].n1 == n1 && fabsf((float)k_caps[a].x - x) < 5.0f)
+            return x + (x < 0 ? -71.0f : 71.0f);
+    return x;
+}
+/* A side wall's front end, in the model's coordinates, from the grid's edge
+ * X: its depth (the nearest tall corner on or a little past that line: the
+ * wall, a bay window's post) and how far out its front reaches there. */
+static int side_front(uint32_t model, float X, float* zf, float* xo, float* ystep, float* xlow, float* zfs) {
+    const uint32_t vs = model + psx_mod_read_word(model + 4u);
+    const int nv = (int16_t)psx_mod_read_half(vs + 4u);
+    const float sg = X < 0 ? -1.0f : 1.0f;
+    float z0 = 1e9f;
+    for (int i = 0; i < nv && nv <= 4096; ++i) {
+        const uint32_t e = vs + 8u + 8u * (uint32_t)i;
+        const float x = (float)(int16_t)psx_mod_read_half(e), y = (float)(int16_t)psx_mod_read_half(e + 2u),
+                    z = (float)(int16_t)psx_mod_read_half(e + 4u), out = sg * (x - X);
+        if (out < -40.0f || out > 160.0f || y > -250.0f) continue;
+        if (z < z0) z0 = z;
+    }
+    if (z0 > 1e8f) return 0;
+    float best = X;
+    int found = 0;
+    for (int i = 0; i < nv && nv <= 4096; ++i) {
+        const uint32_t e = vs + 8u + 8u * (uint32_t)i;
+        const float x = (float)(int16_t)psx_mod_read_half(e), z = (float)(int16_t)psx_mod_read_half(e + 4u), out = sg * (x - X);
+        if (out < -30.0f || out > 100.0f || fabsf(z - z0) > 40.0f) continue;
+        if (sg * (x - best) > 0 || !found) best = x;
+        found = 1;
+    }
+    *zf = z0;
+    /* the wall's own face (no board, a post or a frame past it): the board
+     * drawn there (end_caps) reaches 71 out */
+    *xo = found && sg * (best - X) > 0 ? best : cap_out(model, best);
+    /* a bay window's post reaches out only down to the sill: under it the
+     * front is the wall's, further in */
+    float yb = -1e9f, xl = -1e9f;
+    for (int i = 0; i < nv && nv <= 4096; ++i) {
+        const uint32_t e = vs + 8u + 8u * (uint32_t)i;
+        const float x = (float)(int16_t)psx_mod_read_half(e), y = (float)(int16_t)psx_mod_read_half(e + 2u),
+                    z = (float)(int16_t)psx_mod_read_half(e + 4u);
+        if (fabsf(z - z0) > 40.0f || fabsf(x - *xo) > 4.0f) continue;
+        if (y > yb) yb = y;
+    }
+    *ystep = yb;
+    for (int i = 0; i < nv && nv <= 4096; ++i) {
+        const uint32_t e = vs + 8u + 8u * (uint32_t)i;
+        const float x = (float)(int16_t)psx_mod_read_half(e), y = (float)(int16_t)psx_mod_read_half(e + 2u),
+                    z = (float)(int16_t)psx_mod_read_half(e + 4u), out = sg * (x - X);
+        if (fabsf(z - z0) > 40.0f || y <= yb + 4.0f || out < -30.0f || out > 100.0f) continue;
+        if (xl < -1e8f || sg * (x - xl) > 0) xl = x;
+    }
+    *xlow = xl < -1e8f || yb > -20.0f ? *xo : (sg * (xl - X) > 0 ? xl : cap_out(model, xl));
+    /* the line goes through the corner itself: at its own depth */
+    float za = 1e9f, zb = 1e9f;
+    const float xa = best, xb = xl < -1e8f ? xa : xl;
+    for (int i = 0; i < nv && nv <= 4096; ++i) {
+        const uint32_t e = vs + 8u + 8u * (uint32_t)i;
+        const float x = (float)(int16_t)psx_mod_read_half(e), z = (float)(int16_t)psx_mod_read_half(e + 4u);
+        if (fabsf(z - z0) > 40.0f) continue;
+        if (fabsf(x - xa) < 1.0f && z < za) za = z;
+        if (fabsf(x - xb) < 1.0f && z < zb) zb = z;
+    }
+    zfs[0] = za < 1e8f ? za : z0;
+    zfs[1] = zb < 1e8f ? zb : zfs[0];
+    return 1;
+}
+/* The plane through the camera and a side wall's front end (the vertical
+ * line at x, z), facing the point "inside" (all in the room's coordinates).
+ * The rooms have no front wall: past that line a wide picture sees out of
+ * the room, where nothing seen through the wall may show. */
+static int front_plane(const Cam* cam, float x, float zf, const float* inside, float* pl) {
+    float a[3][3];
+    const float w[3][3] = {{x, 0, zf}, {x, -400.0f, zf}, {inside[0], inside[1], inside[2]}};
+    for (int j = 0; j < 3; ++j)
+        for (int i = 0; i < 3; ++i) {
+            a[j][i] = (float)(i == 0 ? cam->tx : i == 1 ? cam->ty : cam->tz);
+            for (int k = 0; k < 3; ++k) a[j][i] += (float)cam->r[3 * i + k] * w[j][k] / 4096.0f;
+        }
+    float n[3] = {a[0][1] * a[1][2] - a[0][2] * a[1][1], a[0][2] * a[1][0] - a[0][0] * a[1][2], a[0][0] * a[1][1] - a[0][1] * a[1][0]};
+    const float sd = n[0] * a[2][0] + n[1] * a[2][1] + n[2] * a[2][2];
+    if (sd == 0) return 0;
+    for (int i = 0; i < 3; ++i) pl[i] = sd < 0 ? -n[i] : n[i];
+    pl[3] = 0;
+    return 1;
+}
+
+/* The same daylight behind the room one is in. Its windows show the painted
+ * garden only where the PS1 camera looked; wider, the rest of the glass was
+ * the black of nothing drawn, while seen from the next room (portal_sky) it
+ * is sky. Planes on the room's own walls, at the far depth: they show only
+ * where the walls have holes. */
+static void room_sky(uint32_t sect, const Cam* cam) {
+    Grid g;
+    const uint32_t shell = slot_model(psx_mod_read_half(sect + 8u));
+    if (!shell || !grid_at(sect, &g)) return;
+    const float ox = (float)(int16_t)psx_mod_read_half(sect + 10u), oy = (float)(int16_t)psx_mod_read_half(sect + 12u),
+                oz = (float)(int16_t)psx_mod_read_half(sect + 14u);
+    /* the walls stand round the floor's grid (left, right, back; the front is
+     * open). What of each the shell fills: the span along it and the height,
+     * from its corners in that plane (the stage sets stand further out) */
+    static uint32_t s_model, s_sect;
+    static float span[3][4], plane[3];
+    if (shell != s_model || sect != s_sect) {
+        const uint32_t vs = shell + psx_mod_read_word(shell + 4u);
+        const int nv = (int16_t)psx_mod_read_half(vs + 4u);
+        if (nv <= 0 || nv > 4096) return;
+        plane[0] = -(float)g.hw; plane[1] = (float)g.hw; plane[2] = (float)g.hd;
+        for (int w = 0; w < 2; ++w) {
+            /* a side wall off the grid's edge (the dining room's bay stands
+             * out past it, nothing of the shell on that line): the plane of
+             * its tallest stretch a little further out */
+            const float sg = w ? 1.0f : -1.0f;
+            int on = 0;
+            float best = 0, longest = 0;
+            for (int i = 0; i < nv; ++i) {
+                const uint32_t e = vs + 8u + 8u * (uint32_t)i;
+                const float x = (float)(int16_t)psx_mod_read_half(e) + ox, y = (float)(int16_t)psx_mod_read_half(e + 2u) + oy;
+                if (fabsf(x - plane[w]) <= 20.0f) on = 1;
+                const float out = sg * (x - plane[w]);
+                if (out <= 20.0f || out >= 160.0f || y >= -300.0f) continue;
+                float lo = 1e9f, hi = -1e9f;   /* how long a stretch of wall stands on this line */
+                for (int j = 0; j < nv; ++j) {
+                    const uint32_t f = vs + 8u + 8u * (uint32_t)j;
+                    if ((float)(int16_t)psx_mod_read_half(f) + ox != x) continue;
+                    const float z = (float)(int16_t)psx_mod_read_half(f + 4u);
+                    if (z < lo) lo = z;
+                    if (z > hi) hi = z;
+                }
+                if (hi - lo > longest) { longest = hi - lo; best = x; }
+            }
+            if (!on && longest > 0) plane[w] = best;
+        }
+        for (int w = 0; w < 3; ++w) {
+            const int ax = w < 2 ? 0 : 2, along = w < 2 ? 2 : 0;
+            const float o[3] = {ox, oy, oz};
+            span[w][0] = span[w][2] = 1e9f; span[w][1] = span[w][3] = -1e9f;
+            for (int i = 0; i < nv; ++i) {
+                const uint32_t e = vs + 8u + 8u * (uint32_t)i;
+                if (fabsf((float)(int16_t)psx_mod_read_half(e + 2u * (uint32_t)ax) + o[ax] - plane[w]) > 20.0f) continue;
+                const float u = (float)(int16_t)psx_mod_read_half(e + 2u * (uint32_t)along) + o[along], y = (float)(int16_t)psx_mod_read_half(e + 2u) + oy;
+                if (u < span[w][0]) span[w][0] = u;
+                if (u > span[w][1]) span[w][1] = u;
+                if (y < span[w][2]) span[w][2] = y;
+                if (y > span[w][3]) span[w][3] = y;
+            }
+        }
+        s_model = shell;
+        s_sect = sect;
+    }
+    Cone near;
+    near.n = 1;
+    near.pl[0][0] = near.pl[0][1] = 0; near.pl[0][2] = 1.0f; near.pl[0][3] = -NEAR_Z;
+    PSXModNativePoly t;
+    memset(&t, 0, sizeof t);
+    t.code = 0x38;
+    t.flags = PSX_MOD_NATIVE_ORDERED | PSX_MOD_NATIVE_BEHIND;
+    t.zorder = PORTAL_Z + 30000.0f;
+    for (int w = 0; w < 3; ++w) {
+        if (span[w][1] - span[w][0] < 1.0f || span[w][3] - 30.0f - span[w][2] < 1.0f) continue;
+        /* a side wall's window reaches its front end, and its deep sill is
+         * seen past it at a slant: the sky goes on toward the front, but not
+         * past the line where the wall ends (out of the room); in two bands
+         * where that line steps in under a bay window's sill */
+        float zf = 0, xo = 0, ys = 1e9f, xl = 0, zfs[2] = {0, 0};
+        const int cut = w < 2 && side_front(shell, (w ? (float)g.hw : -(float)g.hw) - ox, &zf, &xo, &ys, &xl, zfs);
+        const float ytop = span[w][2], ybot = span[w][3] - 30.0f;
+        /* the band's edge a little over the sill: the sky lies further back
+         * than the sill's front, at that height it shows lower down, past
+         * the post's foot */
+        ys -= 25.0f;
+        for (int band = 0; band < 2; ++band) {
+            const float y0 = band ? (cut && ys + oy > ytop && ys + oy < ybot ? ys + oy : ybot) : ytop;
+            const float y1 = band ? ybot : (cut && ys + oy > ytop && ys + oy < ybot ? ys + oy : ybot);
+            if (y1 - y0 < 1.0f) continue;
+            Cone sc = near;
+            float lo_along = span[w][0];
+            if (cut) {
+                const float in[3] = {plane[w] * 0.5f, -100.0f, zf + oz + 200.0f};
+                if (front_plane(cam, (band ? xl : xo) + ox, zfs[band] + oz, in, sc.pl[sc.n])) { ++sc.n; lo_along -= 400.0f; }
+            }
+            PV q[4];
+            for (int i = 0; i < 4; ++i) {
+                /* not down to the ground: the floor has no depth, the sky would
+                 * lie over its far edge, a pale line along a fence's foot; no
+                 * window comes that low */
+                const float u = i == 1 || i == 2 ? span[w][1] : lo_along, y = i < 2 ? y0 : y1;
+                /* grid coordinates, as the shell's corners above; to the model's */
+                const float p3[3] = {(w < 2 ? plane[w] : u) - ox, y - oy, (w < 2 ? u : plane[w]) - oz};
+                float v[3] = {(float)cam->tx, (float)cam->ty, (float)cam->tz};
+                for (int a2 = 0; a2 < 3; ++a2)
+                    for (int b2 = 0; b2 < 3; ++b2) v[a2] += (float)cam->r[3 * a2 + b2] * (p3[b2] + (b2 == 0 ? ox : b2 == 1 ? oy : oz)) / 4096.0f;
+                /* the colour from the height, the same in both bands */
+                static const float up[3] = {144, 168, 240}, low[3] = {208, 224, 248};
+                const float f = ybot > ytop ? (y - ytop) / (ybot - ytop) : 0.0f;
+                q[i] = (PV){v[0], v[1], v[2], 0, 0, {0, 0, 0}};
+                for (int c = 0; c < 3; ++c) q[i].c[c] = up[c] + (low[c] - up[c]) * f;    /* y grows downwards */
+            }
+            queue_in_cone(q, 4, &sc, cam, &t);
+        }
+    }
 }
 
 static uint32_t draw_portals(struct CPUState* cpu, uint32_t prim, uint32_t entry, int view, int kind, const Cam* cam) {
@@ -3213,10 +4395,24 @@ static uint32_t draw_portals(struct CPUState* cpu, uint32_t prim, uint32_t entry
     static const float none[3] = {0, 0, 0};
     const PortalRoom here = *portals_of(sect), *pr = &here;
     s_nwords = 0;
+    {   /* no room drawn for a while (the menus, a level loading): work the
+         * doorways out afresh, from the rooms as they are once it is in */
+        static clock_t s_seen;
+        const clock_t now = clock();
+        if (now - s_seen > CLOCKS_PER_SEC / 2) s_portal_rooms = 0;
+        s_seen = now;
+    }
+    room_sky(sect, cam);
     for (int i = 0; i < pr->n; ++i) {
         const Portal* p = &pr->p[i];
         Cone cone;
         if (!cone_of(p, cam, none, &cone)) continue;
+        float wlo, whi;
+        if (p->n[0] != 0 && wall_span(sect, 0, p->q[0][0] - p->n[0], &wlo, &whi)) {
+            float in[3] = {0, 0, 0};
+            for (int k = 0; k < 4; ++k) for (int a = 0; a < 3; ++a) in[a] += 0.25f * p->q[k][a];
+            if (front_plane(cam, p->q[0][0] - p->n[0], wlo, in, cone.pl[cone.n])) ++cone.n;
+        }
         portal_sky(p, &cone, cam);
         draw_behind(cpu, p, &cone, cam, 0);
     }
@@ -3226,12 +4422,13 @@ static uint32_t draw_portals(struct CPUState* cpu, uint32_t prim, uint32_t entry
         fprintf(stdout, "TOMJERRY DOORS: up to %d polygons seen through doorways\n", most);
         fflush(stdout);
     }
-    if (tj_big_memory() && flush_far(view, entry)) return prim;
+    if (tj_big_memory() && flush_far(view + 2 * g_tj_pass, entry)) return prim;
     if (!full++) { fprintf(stdout, "TOMJERRY DOORS: %d polygons in the game's own buffer\n", s_nwords); fflush(stdout); }
     return flush_words(prim, entry);
 }
 
 static int floor_filter(struct CPUState* cpu, uint32_t address) {
+    if (s_on) view_columns();
     (void)address;
     if (!s_on || !psx_mod_native_supported()) return 0;
     const uint32_t view = psx_mod_read_word(VIEWS + 4u * (cpu->gpr[4] & 0xFFFFu));
@@ -3242,14 +4439,10 @@ static int floor_filter(struct CPUState* cpu, uint32_t address) {
     const int w = psx_mod_read_half(grid), d = psx_mod_read_half(grid + 2u);
     if ((w + 1) * (d + 1) > MAX_GRID) return 0;
     const uint32_t tiles = psx_mod_read_word(view + 312u + 4u * psx_mod_read_word(FRAME_BUF));
-    /* the column window around the camera */
-    const int32_t camx = (int16_t)psx_mod_read_half(psx_mod_read_word(view + 300u) + 8u);
-    const int32_t centre = -camx / 87 + (w >> 1), extra = (2 * d) / 3;
-    int lo = centre + (int16_t)psx_mod_read_half(FLOOR_WIN_LO) - extra;
-    int hi = centre + (int16_t)psx_mod_read_half(FLOOR_WIN_HI) + extra;
-    if ((int16_t)lo < 0) lo = 0;
-    if (w < (int16_t)hi) hi = w;
-    const int cnt = hi - lo;
+    /* every column: the game's window round the camera (even widened) left
+     * the floor short of a side wall at the edge of a wide picture, the sky
+     * showing in a strip along the wall's foot. The buffer holds them all. */
+    const int lo = 0, hi = w, cnt = hi - lo;
 
     const uint32_t* c = cpu->gte_ctrl;
     const int64_t r[9] = {
@@ -3263,9 +4456,21 @@ static int floor_filter(struct CPUState* cpu, uint32_t address) {
     for (int row = 0; row <= d; ++row)
         for (int col = lo; col <= hi && cnt >= 0; ++col) {
             const uint32_t e = verts + 8u * (uint32_t)(row * (w + 1) + col);
-            s_grid[row * (w + 1) + col] = project(r, tx, ty, tz, ofx, ofy, h, xs,
-                (int16_t)psx_mod_read_half(e), (int16_t)psx_mod_read_half(e + 2u),
-                (int16_t)psx_mod_read_half(e + 4u));
+            int64_t X = (int16_t)psx_mod_read_half(e), Y = (int16_t)psx_mod_read_half(e + 2u), Z = (int16_t)psx_mod_read_half(e + 4u);
+            /* The floor stops on the line where the walls stand: drawn with
+             * the walls' own corners there, a hair of background stays
+             * between them at high resolution. Under the back and side walls
+             * it goes on a little; the walls cover it. */
+            const int nb[4][2] = {{row == d && d > 0 ? row - 1 : -1, col}, {row, col == 0 && w > 0 ? 1 : -1}, {row, col == w && w > 0 ? w - 1 : -1},
+                                  {row == 0 && d > 0 ? 1 : -1, col}};   /* row 0: the far edge, at the back wall or fence */
+            for (int k = 0; k < 4; ++k) {
+                if (nb[k][0] < 0 || nb[k][1] < 0) continue;
+                const uint32_t f = verts + 8u * (uint32_t)(nb[k][0] * (w + 1) + nb[k][1]);
+                const float ax = (float)(X - (int16_t)psx_mod_read_half(f)), az = (float)(Z - (int16_t)psx_mod_read_half(f + 4u));
+                const float len = sqrtf(ax * ax + az * az);
+                if (len > 1.0f) { X += (int64_t)lrintf(ax * FLOOR_TUCK / len); Z += (int64_t)lrintf(az * FLOOR_TUCK / len); }
+            }
+            s_grid[row * (w + 1) + col] = project(r, tx, ty, tz, ofx, ofy, h, xs, X, Y, Z);
         }
 #define G(rr, cc) (&s_grid[(rr) * (w + 1) + (cc)])
 
@@ -3401,6 +4606,7 @@ static void comp_matrix(struct CPUState* cpu, uint32_t a, uint32_t b, uint32_t o
 }
 
 static int draw_actor_filter(struct CPUState* cpu, uint32_t address) {
+    if (s_on) view_columns();
     (void)address;
     if (!s_on || !psx_mod_native_supported()) return 0;
     const uint32_t model = cpu->gpr[4], ot = cpu->gpr[5], colors = cpu->gpr[7] + 8u;
@@ -3543,9 +4749,9 @@ static void native_state(void) {
     ADD(s_door); ADD(s_know); ADD(s_dice); ADD(s_exit_cell); ADD(s_exit_actor); ADD(s_raise); ADD(s_hand); ADD(s_actor_bias);
 #undef ADD
 }
-void tj_native_heights(float h[2]) { for (int i = 0; i < 2; ++i) h[i] = s_lift[i].h; }
-void tj_native_heights_mid(const float was[2]) {
-    for (int i = 0; i < 2; ++i)
+void tj_native_heights(float h[4]) { for (int i = 0; i < 4; ++i) h[i] = s_lift[i].h; }
+void tj_native_heights_mid(const float was[4]) {
+    for (int i = 0; i < 4; ++i)
         if (fabsf(s_lift[i].h - was[i]) < 130.0f) s_lift[i].h = 0.5f * (s_lift[i].h + was[i]);
 }
 
@@ -3556,6 +4762,11 @@ PSX_MOD_CONSTRUCTOR(psx_register_tomjerry_native_plugin) {
     (void)psx_mod_register_function_filter_plugin("tomjerry.native", FN_DRAW_ACTOR, draw_actor_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.native", FN_FLOOR, floor_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.native", FN_CAMERA_SET, camera_filter);
+    {   /* after the views (lights, pause, the match's end); the camera's step */
+        static const uint32_t back[] = {0x800502E4u, 0x8003E1C0u, 0x8003DB18u, 0x80040A48u};
+        for (unsigned i = 0; i < sizeof back / sizeof *back; ++i)
+            (void)psx_mod_register_function_filter_plugin("tomjerry.native", back[i], cam_back_filter);
+    }
     (void)psx_mod_register_function_filter_plugin("tomjerry.native", FN_OBJ_POS, slope_pos_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.native", FN_SET_TRANS, slope_trans_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.native", FN_CONTACT, contact_filter);
