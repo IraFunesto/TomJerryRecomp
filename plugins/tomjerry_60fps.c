@@ -70,10 +70,10 @@ void tj_state_load(const uint8_t* in) {
     for (int i = 0; i < s_nreg; ++i) { memcpy(s_reg[i].p, in, s_reg[i].size); in += s_reg[i].size; }
 }
 
-static struct { void* p; uint32_t size; } s_more[64];
+static struct { void* p; uint32_t size; } s_more[96];
 static int s_nmore;
 void tj_state_add_more(void* p, uint32_t size) {
-    if (s_nmore < 64) { s_more[s_nmore].p = p; s_more[s_nmore++].size = size; }
+    if (s_nmore < 96) { s_more[s_nmore].p = p; s_more[s_nmore++].size = size; }
 }
 uint32_t tj_state_more_size(void) {
     uint32_t n = 0;
@@ -147,7 +147,7 @@ typedef struct {
     int8_t room;
     int moved;                     /* this step: was -> now */
     int16_t npos[3], nang[3];
-    uint8_t nanim;
+    uint8_t nanim, state;
 } Was;
 static struct {
     int live;                      /* the loop is being driven */
@@ -176,6 +176,7 @@ static void note(uint32_t o, int room) {
     w->kind = psx_mod_read_byte(o + 237u);
     w->anim = psx_mod_read_byte(o + 253u);
     w->room = (int8_t)room;
+    w->state = psx_mod_read_byte(o + 236u);
     w->moved = 0;
     for (uint32_t k = 0; k < 3; ++k) { w->pos[k] = rs(o + 2u * k); w->ang[k] = rs(o + 24u + 2u * k); }
 }
@@ -245,6 +246,8 @@ static void measure(void) {
         w->moved = 0;
         if (!is_live(o) || psx_mod_read_byte(o + 237u) != w->kind) continue;
         if (i < tj_players() && (int8_t)psx_mod_read_byte(o + 692u) != w->room) continue;
+        /* in a hand (2) it is where the hand is, and its own place is an old one: let go of, it does not come from there */
+        if (i >= tj_players() && (w->state == 2u) != (psx_mod_read_byte(o + 236u) == 2u)) continue;
         for (uint32_t k = 0; k < 3; ++k) { w->npos[k] = rs(o + 2u * k); w->nang[k] = rs(o + 24u + 2u * k); }
         w->nanim = psx_mod_read_byte(o + 253u);
         if (psx_mod_read_word(o + 176u) != w->model) w->anim = w->nanim;
@@ -292,27 +295,6 @@ static uint8_t s_host[1u << 19];    /* the plugins' state (tj_state_*) */
 static int s_check, s_kept;         /* kept: between the first pass's step and its end */
 static uint8_t *s_all, *s_hits;
 
-static void spans(int back) {
-    uint8_t *ram = memory_get_ram_ptr(), *k = s_keep;
-    for (unsigned i = 0; i < NSPAN; ++i) {
-        const uint32_t n = k_span[i].hi - k_span[i].lo;
-        if (back) memcpy(ram + k_span[i].lo, k, n); else memcpy(k, ram + k_span[i].lo, n);
-        k += n;
-    }
-    for (int i = 0; i < s_st.n; ++i) {
-        const uint32_t at = s_st.o[i].obj & 0x7FFFFFu;
-        if (at < 0x80000u || (at >= 0x6F0000u && at < 0x700000u)) continue;   /* (the characters are in the data) */
-        /* the heap's word before a block: its size, with the top bit set. Never
-         * past it: the next block may be an ordering table in use */
-        const uint32_t head = *(const uint32_t*)(ram + at - 4u);
-        uint32_t n = head & 0x7FFFFFFFu;
-        if (!(head >> 31) || n < 192u) continue;
-        if (n > OBJ_BYTES) n = OBJ_BYTES;
-        if (back) memcpy(ram + at, k, n); else memcpy(k, ram + at, n);
-        k += OBJ_BYTES;
-    }
-}
-
 /* The drawing also gives objects back to the heap (an effect that ends, an
  * item that disappears) and takes new ones. The objects and their lists are
  * put back, so the heap must be too: else the second pass gives the same
@@ -341,6 +323,57 @@ static void heap_back(void) {
     uint32_t* ram = (uint32_t*)memory_get_ram_ptr();
     for (uint32_t i = 0; i < s_heap.n; ++i) ram[s_heap.at[i] >> 2] = s_heap.word[i];
     s_heap.n = 0;
+}
+
+/* The objects' own blocks. Which they are, and how long, is settled once, when
+ * they are kept: an object noted before the step may be gone by now, and the
+ * word before it is then whatever the memory held. Asked again when all was put
+ * back, after the drawing had made something new there, it could answer
+ * otherwise: every object after it got the one before's data, a list closed on
+ * itself, and the match stood still or broke. So: only blocks of the heap in
+ * use, by the heap's own chain, and the same ones both ways. */
+#define MAX_KEEP 1024u
+static struct { uint32_t n, used, lo, hi, at[MAX_KEEP], len[MAX_KEEP]; } s_blk;
+static uint32_t block_len(uint32_t at) {     /* 0: no block in use starts there */
+    uint32_t lo = HEAP_WORDS, hi = s_heap.n;
+    while (lo < hi) {
+        const uint32_t m = (lo + hi) / 2u;
+        if (s_heap.at[m] < at - 4u) lo = m + 1u; else hi = m;
+    }
+    return lo < s_heap.n && s_heap.at[lo] == at - 4u && s_heap.word[lo] >> 31 ? s_heap.word[lo] & 0x7FFFFFFFu : 0u;
+}
+static void keep_block(uint32_t o, int room) {
+    const uint32_t at = o & 0x7FFFFFu;
+    if (at < 0x80000u || (at >= 0x6F0000u && at < 0x700000u) || is_live(o)) return;   /* (the characters are in the data) */
+    live_add(o, room);
+    /* never past its end: the next block may be an ordering table in use */
+    uint32_t n = block_len(at);
+    if (n < 192u || s_blk.n >= MAX_KEEP) return;
+    if (n > OBJ_BYTES) n = OBJ_BYTES;
+    if (s_blk.used + n > MAX_OBJ * OBJ_BYTES) return;
+    if (!s_blk.n || at < s_blk.lo) s_blk.lo = at;
+    if (!s_blk.n || at + n > s_blk.hi) s_blk.hi = at + n;
+    s_blk.at[s_blk.n] = at;
+    s_blk.len[s_blk.n++] = n;
+    s_blk.used += n;
+}
+static void spans(int back) {
+    uint8_t *ram = memory_get_ram_ptr(), *k = s_keep;
+    for (unsigned i = 0; i < NSPAN; ++i) {
+        const uint32_t n = k_span[i].hi - k_span[i].lo;
+        if (back) memcpy(ram + k_span[i].lo, k, n); else memcpy(k, ram + k_span[i].lo, n);
+        k += n;
+    }
+    if (!back) {
+        memset(s_live, 0, sizeof s_live);
+        s_blk.n = s_blk.used = 0;
+        for (int i = 0; i < s_st.n; ++i) keep_block(s_st.o[i].obj, 0);
+        each_object(keep_block);                   /* those the step has made */
+    }
+    for (uint32_t i = 0; i < s_blk.n; ++i) {
+        if (back) memcpy(ram + s_blk.at[i], k, s_blk.len[i]); else memcpy(k, ram + s_blk.at[i], s_blk.len[i]);
+        k += s_blk.len[i];
+    }
 }
 
 static void lists_check(const char* when);
@@ -380,7 +413,8 @@ static uint32_t s_pk[256 * 17];
 static int s_npk;
 static int in_spans(uint32_t a) {
     for (unsigned i = 0; i < NSPAN; ++i) if (a >= k_span[i].lo && a < k_span[i].hi) return 1;
-    for (int i = 0; i < s_st.n; ++i) if (a - (s_st.o[i].obj & 0x7FFFFFu) < OBJ_BYTES) return 1;
+    if (s_blk.n && a >= s_blk.lo && a < s_blk.hi)
+        for (uint32_t i = 0; i < s_blk.n; ++i) if (a - s_blk.at[i] < s_blk.len[i]) return 1;
     return 0;
 }
 static void list_packets(void) {
@@ -470,11 +504,37 @@ static void lists_check(const char* when) {
     }
 }
 
+/* test (TJ_HEAP): what the first picture did to the heap, and whether a packet that stays
+ * lies in the heap at all, or over the word before a block */
+static void half_watch(void) {
+    static int on = -1;
+    static uint32_t halves, changed, inside, told;
+    if (on < 0) on = getenv("TJ_HEAP") != NULL;
+    if (!on) return;
+    const uint32_t* ram = (const uint32_t*)memory_get_ram_ptr();
+    ++halves;
+    uint32_t diff = 0;
+    for (uint32_t i = 0; i < s_heap.n; ++i) diff += ram[s_heap.at[i] >> 2] != s_heap.word[i];
+    changed += diff != 0;
+    for (int i = 0; i < s_npk; ++i) {
+        const uint32_t a = s_pk[17 * i], e = a + 4u * ((s_pk[17 * i + 1] >> 24) + 1u);
+        if (a >= k_span[0].lo && a < k_span[1].hi) { if (e <= k_span[1].hi) continue; }
+        else if (a >= 0x6F0000u) continue;
+        ++inside;
+        for (uint32_t j = HEAP_WORDS; j < s_heap.n; ++j)
+            if (s_heap.at[j] + 4u > a && s_heap.at[j] < e && told < 40u) {
+                ++told;
+                printf("TOMJERRY HEAP: step %u: a packet at %06X of %u bytes lies over the head of block %06X (%08X -> %08X)\n", psx_mod_read_word(STEPS), a, e - a, s_heap.at[j], s_heap.word[j], ram[s_heap.at[j] >> 2]);
+            }
+    }
+    if (halves % 3000u == 0u) { printf("TOMJERRY HALVES: %u first pictures, the heap changed in %u, %u packets in the objects\n", halves, changed, inside); fflush(stdout); }
+}
 static void put_back(void) {
     if (!s_kept && !s_old) return;  /* nothing of this step is kept: never put back an older one */
     s_kept = 0;
     list_packets();
-    heap_back();        /* first: spans() reads the blocks' sizes */
+    half_watch();
+    heap_back();
     spans(1);
     for (int i = 0; i < s_npk; ++i) {
         const uint32_t* k = s_pk + 17 * i;
@@ -508,7 +568,9 @@ static int pads_filter(struct CPUState* cpu, uint32_t address) {
     /* a step is due every second VBlank; late: this one gets one picture */
     /* online never: the emulated GPU's time depends on each PC's view (the
      * width drawn), so lateness would differ and so would the games */
-    const int late = !g_psx_mod_lockstep && (int32_t)(now - s_st.due) > 1;
+    static int halves = -1;           /* test (TJ_HALVES): two pictures always, as online, however fast it runs */
+    if (halves < 0) halves = getenv("TJ_HALVES") != NULL;
+    const int late = !g_psx_mod_lockstep && !halves && (int32_t)(now - s_st.due) > 1;
     s_st.due += 2u;
     if ((int32_t)(now - s_st.due) > 6) s_st.due = now;
     if (wanted()) {
@@ -607,6 +669,7 @@ static void activate(void) {
         tj_state_add_more(&s_kept, sizeof s_kept);
         tj_state_add_more(s_keep, sizeof s_keep);
         tj_state_add_more(&s_heap, sizeof s_heap);
+        tj_state_add_more(&s_blk, sizeof s_blk);
         tj_state_add_more(s_host, sizeof s_host);
     }
     s_on = 1;

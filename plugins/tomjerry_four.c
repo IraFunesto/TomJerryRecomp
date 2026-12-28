@@ -30,6 +30,7 @@
 
 #include "cpu_state.h"
 #include "mod_plugins.h"
+#include "psx_modrb.h"
 #include "tomjerry_state.h"
 
 #define PLUGIN      "tomjerry.bigmemory"
@@ -126,9 +127,11 @@ uint32_t tj_room_slot(int k) {
 
 /* a character's kind and body: 0 Jerry, 1 Quackers, 2 Tom, 3 Spike, 4 Toodles */
 int tj_four_kind(int slot) { return g_tj_four.pick[slot] < 2 ? 190 : 189; }
+int tj_cast_extra(int pick, int skin);
 int tj_four_cast(int slot) {
     static const int k[5] = {0, 1, 0, 2, 3};
     const int p = g_tj_four.pick[slot], s = g_tj_four.skin[slot];
+    if (p < 0 || p > 4) return tj_cast_extra(p, s);             /* (tomjerry_more.h) */
     const int wear = tj_cast_wear(p, s);             /* (the costumes: tomjerry_outfit_build.h) */
     return wear ? wear : k[p];
 }
@@ -219,6 +222,14 @@ static int kind_filter(struct CPUState* cpu, uint32_t address) {
     cpu->gpr[2] = i == 0 ? JERRY : i == 1 ? TOM : EXTRA(i);
     return 1;
 }
+/* Somebody to throw at who is not there: the game reads only the room (+692) of who it is
+ * aimed at, sees it is another one, and lets the thing go straight on. */
+#define NOBODY      0x807BFA00u      /* (after the kennel's models) */
+static uint32_t nobody(uint32_t by) {
+    if (!tj_big_memory()) return by == JERRY ? TOM : JERRY;
+    psx_mod_write_byte(NOBODY + 692u, (uint8_t)(rb(by + 692u) + 64u));
+    return NOBODY;
+}
 /* the other one: the nearest to fight */
 /* No aiming: as a blow starts the game (0x8004CC2C) turned whoever strikes to the
  * nearest opponent in front, up to 609 away, and sent him there. Told that the other is
@@ -226,8 +237,14 @@ static int kind_filter(struct CPUState* cpu, uint32_t address) {
 #define AIM_RETURN  0x0004CC54u
 #define THROW_RETURN  0x0004C7D8u    /* what flies, let go: it goes to him if he is within 45 degrees of the thrower's front, */
 #define THROW_RETURN2 0x0004C614u    /* else straight on. The nearest at one side must not hide who is in front */
+/* Nor at somebody who cannot be seen (the ink): what is thrown goes straight on. */
 static int other_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
+    const int thrown = (cpu->gpr[31] & 0x1FFFFFFFu) == THROW_RETURN || (cpu->gpr[31] & 0x1FFFFFFFu) == THROW_RETURN2;
+    if (thrown && !s_m.on) {
+        const int me = tj_actor_slot(cpu->gpr[4]);
+        if ((me == 0 || me == 1) && tj_unseen(tj_actor(me ^ 1))) { cpu->gpr[2] = nobody(cpu->gpr[4]); return 1; }
+    }
     if ((cpu->gpr[31] & 0x1FFFFFFFu) == AIM_RETURN) {
         if (tj_actor_slot(cpu->gpr[4]) >= 0 && rb(cpu->gpr[4] + 713u) != 1u) { cpu->gpr[2] = cpu->gpr[4]; return 1; }
     }
@@ -238,12 +255,13 @@ static int other_filter(struct CPUState* cpu, uint32_t address) {
     const uint32_t ra = cpu->gpr[31] & 0x1FFFFFFFu;
     if (a == s_m.victim && s_m.by && s_m.by != a && ra >= 0x4AA18u && ra < 0x4AB10u) { cpu->gpr[2] = s_m.by; return 1; }
     int64_t best = INT64_MAX;
-    int pick = me ? 0 : 1;
+    int pick = -1;
     const int throws = ra == THROW_RETURN || ra == THROW_RETURN2;
     const double turn = rs(a + 26u) * (3.14159265358979 / 2048.0), fx = -sin(turn), fz = -cos(turn);
     for (int i = 0; i < tj_players(); ++i) {
         if (i == me) continue;
         const uint32_t o = tj_actor(i);
+        if (thrown && tj_unseen(o)) continue;
         const int64_t dx = rs(o) - rs(a), dz = rs(o + 4u) - rs(a + 4u);
         int64_t d = dx * dx + dz * dz + (rb(o + 692u) != rb(a + 692u) ? 1ll << 34 : 0) +
                           (!alive(i) ? 1ll << 36 : 0) + (mates(me, i) ? 1ll << 38 : 0);
@@ -254,7 +272,7 @@ static int other_filter(struct CPUState* cpu, uint32_t address) {
         }
         if (d < best) { best = d; pick = i; }
     }
-    cpu->gpr[2] = tj_actor(pick);
+    cpu->gpr[2] = pick < 0 ? nobody(a) : tj_actor(pick);
     return 1;
 }
 
@@ -290,8 +308,25 @@ static int list_out_filter(struct CPUState* cpu, uint32_t address) {
 #define OUT_MOST    300              /* it never fell (its PC left the game) */
 static struct { int32_t down, still, frame; } s_out[4];
 int tj_gone(int i) { return i >= 0 && i < 4 && s_m.on && s_out[i].still > OUT_LIES + OUT_FLASH; }
+int tj_out(int i) { return i >= 0 && i < 4 && s_m.on && tj_players() > 2 && s_out[i].down; }
 /* nothing touches it from the very blow that knocked it out (the user's wish) */
 static int fallen(int i) { return i >= 0 && i < 4 && s_m.on && tj_players() > 2 && (s_out[i].down || !alive(i)); }
+/* Blows and throws knock down who has no health left. What strikes by itself (the traps put
+ * down, the wringer, the kennel) starts its own reaction and takes the health away, no more:
+ * whoever it killed got up again and stood there, until the body vanished. As soon as such
+ * a reaction is over (+249: free to move) they fall as from a blow; and when that was the
+ * last one, the winner cheers. 0: the call was cut short */
+#define FN_MOVEMENT 0x800465C0u      /* (actor, animation) */
+static int fall_step(struct CPUState* cpu, int i) {
+    const uint32_t a = tj_actor(i), fall = rb(a + 237u) == 190u ? 47u : rb(a + 237u) == 189u ? 41u : 0u;
+    int win;
+    if (!fall || alive(i) || !rw(RUNNING) || rb(a + 247u) == fall || !rb(a + 249u) || tj_gone(i)) return 1;
+    const uint32_t down[2] = {a, fall};
+    if (!tj_call(cpu, FN_MOVEMENT, down, 2)) return 0;
+    if (!match_over(&win) || win < 0) return 1;
+    const uint32_t cheer[2] = {tj_actor(win), rs(tj_actor(win) + 684u) < 500 ? 32u : 33u};
+    return tj_call(cpu, FN_MOVEMENT, cheer, 2);
+}
 static void out_step(int i) {
     const uint32_t a = tj_actor(i);
     int win;
@@ -315,26 +350,35 @@ static void out_step(int i) {
  * step is as long as somebody is wide: the better aimed, the more it went right through.
  * All of the step's way counts. */
 #define FLYING 4u                    /* +236, since it was let go */
+static void stout(uint32_t whom, int* lo, int* hi);
 static int throw_lands(uint32_t whom, uint32_t thing) {
     if (rb(thing + 236u) != FLYING || rb(thing + 237u) >= 81u || by_tag(rb(thing + 246u)) == tj_actor_slot(whom)) return 0;
     if (!rs(thing + 8u) && !rs(thing + 12u)) return 0;
-    int lo[2], hi[2], from[2], way[2];
+    int lo[2], hi[2], from[2], way[2], body[2][2] = {{32767, 32767}, {-32768, -32768}}, its[2][2] = {{32767, 32767}, {-32768, -32768}};
     for (uint32_t c = 0; c < 2u; ++c) {
-        int l[2] = {32767, 32767}, h[2] = {-32768, -32768};
         for (uint32_t k = 0; k < 4u; ++k) for (int w = 0; w < 2; ++w) {
             const int v = rs((w ? whom : thing) + 144u + 8u * k + 4u * c);
-            if (v < l[w]) l[w] = v;
-            if (v > h[w]) h[w] = v;
+            int (*const e)[2] = w ? body : its;
+            if (v < e[0][c]) e[0][c] = v;
+            if (v > e[1][c]) e[1][c] = v;
         }
-        lo[c] = l[1] - h[0]; hi[c] = h[1] - l[0];
         from[c] = rs(thing + 4u * c) - rs(whom + 4u * c);
         way[c] = rs(thing + 8u + 4u * c) - rs(whom + 8u + 4u * c);
     }
+    stout(whom, body[0], body[1]);
+    for (int c = 0; c < 2; ++c) { lo[c] = body[0][c] - its[1][c]; hi[c] = body[1][c] - its[0][c]; }
     for (int k = 0; k <= 16; ++k) {
         const int x = from[0] + way[0] * k / 16, z = from[1] + way[1] * k / 16;
         if (x > lo[0] && x < hi[0] && z > lo[1] && z < hi[1]) return 1;
     }
     return 0;
+}
+/* The game's box of a character is Tom's or Jerry's own, and stays so for walls, furniture
+ * and doorways (a tile is 87 wide: a wider one would not get through). Who is stouter
+ * than that was passed through by what one saw hit him: for blows and throws all of him counts. */
+static void stout(uint32_t whom, int* lo, int* hi) {
+    const int w = tj_cast_wide(tj_actor_slot(whom));
+    for (int c = 0; c < 2; ++c) { if (lo[c] > -w) lo[c] = -w; if (hi[c] < w) hi[c] = w; }
 }
 int tj_blow_near(uint32_t a, uint32_t b) {
     const int whom_a = tj_actor_slot(a) >= 0;
@@ -351,6 +395,7 @@ int tj_blow_near(uint32_t a, uint32_t b) {
             if (v > hi[c]) hi[c] = v;
             end[c] += rs(thing + 144u + 8u * k + 4u * c);
         }
+        stout(whom, lo, hi);
         for (int k = 3; k <= 16; ++k) {
             int in = 1;
             for (uint32_t c = 0; c < 2u; ++c) {
@@ -425,11 +470,102 @@ static void next_blow_lands(uint32_t a, uint32_t b) {
     const int anim = rb(by + 247u);
     if (thing && thing == rw(by + 368u) && is_swing(anim) && anim > s_owed[who].swing && rb(whom + 236u) == 1u) psx_mod_write_byte(whom + 236u, 0u);
 }
+/* ---- the power-ups that turn up ----------------------------------------------- */
+/* The game puts them in the room that is as far from one player as from the other: the
+ * same one or two rooms all match long, most often the attic. And which one: by the level,
+ * the ink alone up to level 7. Here any room without a player in it and without one already,
+ * not one of the last two; and all three of them, in a shuffled order, from level 6 on (where
+ * the game has them begin). What is remembered is in the game's memory: the same on every
+ * PC, and put back with it. */
+#define FN_POWER    0x80051A74u      /* (how many kinds the level has + ..: 2 none) */
+#define FN_POWER_IN 0x80051D3Cu      /* (kind, room) */
+#define FN_ROOM_LIVE 0x8004FA9Cu     /* (room): 0 when nobody is in it */
+#define FN_POWER_AT 0x800510F8u      /* (room): is there one */
+#define LEVEL_ROOMS 0x80068A3Cu      /* by level: s8 rooms, -1 */
+#define LYING       0x8006B15Fu      /* by kind: is it about */
+#define POWER_CLOCK 0x8006B10Cu      /* steps since the last turn; +4: u16, how many there are between two */
+#define POWER_KEPT  0x807BFF00u      /* the chance, the kinds still to come, the last two rooms + 1, and of the steak: 1 it was the last, 2 one is about */
+static uint32_t chance(void) {
+    uint32_t v = rw(POWER_KEPT);
+    if (!v) v = rw(0x8006B104u) * 2654435761u ^ (rw(JERRY) + rw(TOM) * 40503u) ^ 0x9E3779B9u;
+    if (!v) v = 1u;
+    v ^= v << 13; v ^= v >> 17; v ^= v << 5;
+    psx_mod_write_word(POWER_KEPT, v);
+    return v >> 8;
+}
+extern uint32_t g_tj_ret;
+/* 1 one has come, 0 there is none to bring, -1 the call was cut short */
+static int power_comes(struct CPUState* cpu, uint32_t list) {
+    const uint32_t was1 = rb(POWER_KEPT + 5u), was2 = rb(POWER_KEPT + 6u);
+    uint32_t room[32], fresh[32];
+    int n = 0, nf = 0;
+    for (uint32_t i = 0; i < 32u; ++i) {
+        const uint32_t r = rb(list + i);
+        if (r == 0xFFu) break;
+        int in = 0;
+        for (int p = 0; p < tj_players(); ++p) in |= rb(tj_actor(p) + 692u) == r;
+        if (in) continue;
+        if (!tj_call(cpu, FN_ROOM_LIVE, &r, 1)) return -1;
+        if (g_tj_ret) continue;
+        if (!tj_call(cpu, FN_POWER_AT, &r, 1)) return -1;
+        if (g_tj_ret & 0xFFu) continue;
+        room[n++] = r;
+        if (r + 1u != was1 && r + 1u != was2) fresh[nf++] = r;
+    }
+    uint32_t left = rb(POWER_KEPT + 4u) & 7u;
+    int kinds[3], nk = 0;
+    for (int again = 0; again < 2 && !nk; ++again) {
+        if (!left || again) left = 7u;
+        for (int k = 0; k < 3; ++k) if (left >> k & 1u && !rb(LYING + 55u + (uint32_t)k)) kinds[nk++] = k;
+    }
+    if (!n || !nk) return 0;
+    const int k = kinds[chance() % (uint32_t)nk];
+    const uint32_t r = nf ? fresh[chance() % (uint32_t)nf] : room[chance() % (uint32_t)n];
+    psx_mod_write_byte(POWER_KEPT + 4u, (uint8_t)(left & ~(1u << k)));
+    psx_mod_write_byte(POWER_KEPT + 6u, (uint8_t)was1);
+    psx_mod_write_byte(POWER_KEPT + 5u, (uint8_t)(r + 1u));
+    const uint32_t a[2] = {55u + (uint32_t)k, r};
+    return tj_call(cpu, FN_POWER_IN, a, 2) ? 1 : -1;
+}
+static uint32_t power_rooms(void) { return tj_big_memory() ? rw(LEVEL_ROOMS + 4u * rw(0x80032628u)) : 0; }
+static int power_filter(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    const uint32_t list = power_rooms();
+    if (list < 0x80000000u || (cpu->gpr[4] & 0xFFu) < 3u) return 0;
+    if (power_comes(cpu, list) >= 0) cpu->gpr[2] = 0;
+    return 1;
+}
+/* The steak is no part of that order: when it is time for one the game first looks at the
+ * health, and with one player under 31% and the other at 50% or more (70% for one of them)
+ * it brings a steak in place of the others, again and again for as long as it stays so. Here
+ * never two in a row where there is something else to bring: that turn is taken before the
+ * game gets to it. 0: the call was cut short. */
+static int steak_step(struct CPUState* cpu) {
+    const uint32_t about = rb(LYING + 54u) ? 2u : 0u, was = rb(POWER_KEPT + 7u), clock = rw(POWER_CLOCK);
+    uint32_t mark = about | (about && !(was & 2u) ? 1u : was & 1u);
+    const uint32_t list = mark & 1u ? power_rooms() : 0;
+    const uint32_t level = rw(0x80032628u) + 1u;
+    if (list >= 0x80000000u && level >= 6u && level != 10u && level != 15u && clock && clock + 1u >= (rw(POWER_CLOCK + 4u) & 0xFFFFu)) {
+        const int come = power_comes(cpu, list);
+        if (come < 0) return 0;
+        if (come) { mark &= ~1u; ww(POWER_CLOCK, 0); }
+    }
+    if (mark != was) psx_mod_write_byte(POWER_KEPT + 7u, (uint8_t)mark);
+    return 1;
+}
+
+#define TRAP_RETURN 0x00044B00u      /* a sprung trap (class 129) touched */
 static int damage_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     const uint32_t whom = cpu->gpr[4], level = rb(0x8006B101u);
     const int me = tj_actor_slot(whom);
     if (me < 0 || me >= 4) return 0;
+    /* A trap that springs strikes whoever touches it at every step, 150 of 1000, until they
+     * have begun to reel (+236: 1). But with the ink the game writes that same mark at every
+     * step, the start of the reeling turns it round, and the trap strikes again and again:
+     * the ironing board alone, 1000 to 0 in 8 steps. The second of protection a hit gives
+     * holds against it too. */
+    if (rb(whom + 711u) == 1u && (cpu->gpr[31] & 0x1FFFFFFFu) == TRAP_RETURN) { cpu->gpr[2] = 0; return 1; }
     s_owed[me].by = 0;
     uint32_t much = cpu->gpr[5] & 0xFFFFu;
     if (rb(whom + 710u) == 1u) much = much * 120u / 100u;
@@ -572,6 +708,7 @@ static void pads(void) {
         const uint32_t at = EXTRA_PAD(i), was = rw(at + 8u);
         pad_of(i, &p);
         uint32_t held = tj_four_buttons(i);
+        if (!tj_online_playing()) held = tj_quick(i, held);
         int x = p.analog ? p.lx : 128, y = p.analog ? p.ly : 128;
         if (held & 0x80u) x = 0; else if (held & 0x20u) x = 255;
         if (held & 0x10u) y = 0; else if (held & 0x40u) y = 255;
@@ -591,13 +728,191 @@ static void pads(void) {
         ww(a + 668u, NO_PAD); ww(a + 672u, NO_PAD + 8u); ww(a + 676u, NO_PAD + 12u); ww(a + 680u, NO_PAD + 16u);
     }
 }
+/* test (TJ_HEAP): the game's memory is a chain of blocks; looked through at every step, the
+ * first link that is wrong is told with what was around it a step before */
+static struct { char where[24]; uint32_t kind, n; } s_lost[64];
+static uint32_t s_blocks[4096], s_nblocks;
+/* what points to a thing must point to a block in use, and one of a thing's size */
+static int lost(const char* where, uint32_t p, uint32_t who) {
+    if (p < rw(rw(0x800326C8u)) || p >= rw(rw(0x800326C8u) + 4u)) return p != 0;
+    uint32_t lo = 0, hi = s_nblocks;
+    while (lo < hi) { const uint32_t mid = (lo + hi) / 2u; if (s_blocks[mid] < p - 4u) lo = mid + 1u; else hi = mid; }
+    const int is = lo < s_nblocks && s_blocks[lo] == p - 4u, head = is ? (int)(rw(p - 4u) >> 31) : 0;
+    if (is && head && (rw(p - 4u) & 0x7FFFFFFCu) >= 0x12Cu) return 0;
+    int t = 0;
+    while (t < 64 && s_lost[t].n && (strcmp(s_lost[t].where, where) || s_lost[t].kind != rb(p + 237u))) ++t;
+    if (t < 64 && !s_lost[t].n++) {
+        snprintf(s_lost[t].where, sizeof s_lost[t].where, "%s", where); s_lost[t].kind = rb(p + 237u);
+        fprintf(stdout, "TOMJERRY HEAP: step %u: %s of %08X (kind %u) points to %08X, which is gone (%s, head %08X): kind %u class %08X state %u room %08X step fn %08X; players in %u %u, hands %08X %08X anim %u %u\n", rw(0x8006B104u), where, who, rb(who + 237u), p,
+            is ? "free or small" : "no block", rw(p - 4u), rb(p + 237u), rw(p + 232u), rb(p + 236u), rw(p + 216u), rw(p + 200u), rb(tj_actor(0) + 692u), rb(tj_actor(1) + 692u), rw(tj_actor(0) + 368u), rw(tj_actor(1) + 368u), rb(tj_actor(0) + 247u), rb(tj_actor(1) + 247u));
+        fflush(stdout);
+    }
+    return 1;
+}
+static void refs_watch(const uint32_t* at, uint32_t n) {
+    memcpy(s_blocks, at, 4u * n); s_nblocks = n;
+    static const uint16_t k_list[6][2] = {{0x308, 180}, {0x310, 188}, {0x318, 196}, {0x320, 204}, {0x328, 208}, {0x330, 212}};
+    static const char* const k_name[6] = {"list 308", "list 310", "list 318", "list 320", "list 328", "list 330"};
+    for (int i = 0; i < tj_players() && i < 4; ++i) {
+        const uint32_t a = tj_actor(i), room = rw(a + 216u);
+        lost("hand", rw(a + 368u), a);
+        if (room < 0x80000000u) continue;
+        for (int l = 0; l < 6; ++l) {
+            uint32_t from = room, k = 0;
+            for (uint32_t o = rw(room + k_list[l][0]); o && k < 200u; from = o, o = rw(o + k_list[l][1]), ++k) {
+                if (tj_actor_slot(o) >= 0) continue;
+                if (lost(k_name[l], o, from)) break;
+                if (l == 5 && rb(o + 237u) != 183u && rw(o + 240u) >= 0x80100000u) lost("companion", rw(o + 240u), o);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < 32u; ++i) {
+        const uint32_t e = 0x8006D488u + 8u * i;
+        if (rb(e) != 1u) continue;
+        lost("to be freed", rw(e + 4u), e);
+        for (uint32_t j = 0; j < i; ++j) if (rb(0x8006D488u + 8u * j) == 1u && rw(0x8006D48Cu + 8u * j) == rw(e + 4u)) lost("freed twice", rw(e + 4u) + 2u, e);
+    }
+}
+static void heap_watch(void) {
+    static int on = -1;
+    static uint32_t at[2][4096], head[2][4096], n[2], cur, step;
+    if (on < 0) on = getenv("TJ_HEAP") != NULL;
+    if (on != 1) return;
+    ++step;
+    const uint32_t heap = rw(0x800326C8u), end = rw(heap + 4u), first = rw(heap + 8u), last = rw(heap + 12u);
+    uint32_t a = rw(heap), k = 0, seen_first = 0, seen_last = 0, bad = 0, lastfree = 0;
+    cur ^= 1u;
+    while (a < end && k < 4096u) {
+        const uint32_t h = rw(a), next = a + 4u + (h & 0x7FFFFFFCu);
+        at[cur][k] = a; head[cur][k++] = h;
+        if (a == first) seen_first = !(h >> 31);
+        if (a == last) seen_last = !(h >> 31);
+        if (!(h >> 31)) lastfree = a;
+        if (next <= a || next > end || h & 3u) { bad = a; break; }
+        a = next;
+    }
+    n[cur] = k;
+    if (!bad) refs_watch(at[cur], k);
+    /* and nobody may write into what is free: who does still holds something that is gone */
+    static uint32_t was_at[4096], was_word[2048], was_n;
+    static struct { uint32_t off, kind, n; } told[64];
+    uint32_t b = lastfree;
+    if (!bad && b) {
+        const uint32_t words = (rw(b) & 0x7FFFFFFCu) / 4u < 2048u ? (rw(b) & 0x7FFFFFFCu) / 4u : 2048u;
+        for (uint32_t i = 0; i < words; ++i) {
+            const uint32_t v = rw(b + 4u + 4u * i);
+            if (was_at[0] == b && i < was_n && was_word[i] != v) {
+                uint32_t o = b + 4u + 4u * i;                   /* the block it was of: its old header is still there, or it is the first */
+                uint32_t back = 0;
+                while (back < 300u && o - back > b + 4u && (rw(o - back - 4u) & 0xFFFFF003u) != 0x80000000u) back += 4u;
+                const uint32_t own = o - back;
+                int t = 0;
+                while (t < 64 && told[t].n && (told[t].off != back || told[t].kind != rb(own + 237u))) ++t;
+                if (t < 64 && !told[t].n++) { told[t].off = back; told[t].kind = rb(own + 237u);
+                    fprintf(stdout, "TOMJERRY HEAP: step %u: written after it was freed: %08X +%u, %08X -> %08X, its size %X class %08X kind %u state %u room %08X step fn %08X\n", rw(0x8006B104u), own, back, was_word[i], v, rw(own - 4u), rw(own + 232u), rb(own + 237u), rb(own + 236u), rw(own + 216u), rw(own + 200u)); fflush(stdout); }
+            }
+            was_word[i] = v;
+        }
+        was_at[0] = b; was_n = words;
+    }
+    if (!bad && seen_first && seen_last && lastfree == last) return;
+    on = 2;
+    fprintf(stdout, "TOMJERRY HEAP: broken at watch step %u, match step %u: at %08X (head %08X), first %08X %u, last %08X %u (really %08X), end %08X, %u blocks\n", step, rw(0x8006B104u), bad, bad ? rw(bad) : 0u, first, seen_first, last, seen_last, lastfree, end, k);
+    const uint32_t o = cur ^ 1u;
+    for (uint32_t i = 0, j = 0; i < n[o] || j < n[cur];) {
+        if (i < n[o] && j < n[cur] && at[o][i] == at[cur][j] && head[o][i] == head[cur][j]) { ++i; ++j; continue; }
+        if (j >= n[cur] || (i < n[o] && at[o][i] <= at[cur][j])) { fprintf(stdout, "  before %08X %08X", at[o][i], head[o][i]); for (uint32_t w = 0; w < 4u; ++w) fprintf(stdout, " %08X", rw(at[o][i] + 4u * w)); fprintf(stdout, " | class %08X kind %u room %08X\n", rw(at[o][i] + 4u + 232u), rb(at[o][i] + 4u + 237u), rw(at[o][i] + 4u + 216u)); ++i; }
+        else { fprintf(stdout, "  now    %08X %08X\n", at[cur][j], head[cur][j]); ++j; }
+    }
+    for (int i = 0; i < tj_players(); ++i) fprintf(stdout, "  player %d room %u hand %08X at %d %d anim %u\n", i + 1, rb(tj_actor(i) + 692u), rw(tj_actor(i) + 368u), rs(tj_actor(i)), rs(tj_actor(i) + 4u), rb(tj_actor(i) + 247u));
+    fflush(stdout);
+}
+/* test (TJ_MONKEY=seed): the players run about by themselves: to things, doors and each other, using all they have */
+static struct { uint32_t seed, step; struct { int32_t x, z, left; uint32_t was, held; } m[4]; } s_monkey;
+static void monkey(struct CPUState* cpu) {
+    static uint32_t on = 2u;
+#define seed s_monkey.seed
+#define step s_monkey.step
+#define m s_monkey.m
+    if (on == 2u) { const char* v = getenv("TJ_MONKEY"); on = v != NULL; seed = v ? (uint32_t)atoi(v) * 7919u + 1u : 0u; }
+    if (!on || rw(RUNNING) == 0u) return;
+#define RND(k) ((seed = seed * 1103515245u + 12345u) >> 16) % (uint32_t)(k)
+    ++step;
+    for (int i = 0; i < tj_players() && i < 4; ++i) {
+        const uint32_t a = tj_actor(i), room = rw(a + 216u), g = room >= 0x80000000u ? rw(room) : 0u;
+        if (g < 0x80000000u) continue;
+        const int w = rs(g), d = rs(g + 2u);
+        static int close_ = -1;
+        if (close_ < 0) close_ = getenv("TJ_MONKEY_CLOSE") != NULL;
+        const int together = close_ && rb(tj_actor((i + 1) % tj_players()) + 692u) == rb(a + 692u);
+        if (!rw(a + 368u) && (RND(together ? 12 : 50)) == 0u) {         /* anything at all in one of its places */
+            static const uint8_t k_real[] = {4, 5, 7, 16, 17, 24, 28, 31, 35, 36, 37, 39, 40, 42, 43, 45, 47, 48, 50, 51, 68, 69, 71, 72, 73};             /* what lies about in level 14 */
+            const uint32_t kind = k_real[RND(sizeof k_real)];
+            const uint32_t at = RND(3);
+            psx_mod_write_half(a + 374u + 2u * at, (uint16_t)kind);
+            psx_mod_write_byte(a + 380u + at, (uint8_t)(1u + (RND(3))));
+        }
+        if ((seed & 0x10000u) && rs(a + 684u) > 0 && rs(a + 684u) < 250 && getenv("TJ_MONKEY_WELL")) psx_mod_write_half(a + 684u, 900u);
+        static uint32_t last[4], lastk[4];
+        const uint32_t in = rw(a + 368u);
+        if (in != last[i]) {
+            fprintf(stdout, "MONKEY %u: player %d hand %08X kind %u class %X -> %08X kind %u class %X, anim %u room %u health %d\n", rw(0x8006B104u), i + 1, last[i], lastk[i] & 0xFFu, lastk[i] >> 8, in, in ? rb(in + 237u) : 0u, in ? rw(in + 232u) : 0u, rb(a + 247u), rb(a + 692u), rs(a + 684u)); fflush(stdout);
+            last[i] = in; lastk[i] = in ? rb(in + 237u) | rw(in + 232u) << 8 : 0u;
+        }
+        if ((RND(300)) == 0u) {                          /* a power-up in this very room */
+            const uint32_t arg[2] = {53u + (RND(5)), rb(a + 692u)};
+            if (!rb(LYING + arg[0]) && !tj_call(cpu, FN_POWER_IN, arg, 2)) return;
+            fprintf(stdout, "MONKEY %u: power-up %u in room %u\n", rw(0x8006B104u), arg[0], arg[1]); fflush(stdout);
+        }
+        if (--m[i].left <= 0) {
+            const uint32_t what = RND(100);
+            m[i].left = 40 + (int)(RND(80));
+            m[i].x = (int)(RND(w * 87)) - (w * 87 >> 1); m[i].z = (int)(RND(d * 87)) - (d * 87 >> 1);
+            if (what < (together ? 6u : 35u)) {
+                const uint32_t cells = g + psx_mod_read_half(g + 6u);
+                for (uint32_t t = 0, c = RND(w * d); t < (uint32_t)(w * d); ++t, c = (c + 1u) % (uint32_t)(w * d)) {
+                    if (!(psx_mod_read_half(cells + 8u * c) & 1u)) continue;
+                    const int cx = (int)c % w, cz = (int)c / w;
+                    m[i].x = cx * 87 + 43 - (w * 87 >> 1) + (cx == 0 ? -300 : cx == w - 1 ? 300 : 0);
+                    m[i].z = cz * 87 + 43 - (d * 87 >> 1) + (cz == 0 ? -300 : cz == d - 1 ? 300 : 0);
+                    m[i].left = 110;
+                    break;
+                }
+            } else if (what < 75u) {
+                static const uint32_t k_list[3][2] = {{776u, 180u}, {800u, 204u}, {816u, 212u}};
+                uint32_t all[96], k = 0;
+                for (int l = 0; l < 3; ++l) for (uint32_t o = rw(room + k_list[l][0]), n = 0; o >= 0x80000000u && n < 64u && k < 96u; o = rw(o + k_list[l][1]), ++n) if (tj_actor_slot(o) < 0) all[k++] = o;
+                if (k) { const uint32_t o = all[RND(k)]; m[i].x = rs(o); m[i].z = rs(o + 4u); }
+                for (uint32_t t = 0; t < k; ++t) if (rw(all[t] + 232u) & 0x100u) { m[i].x = rs(all[t]); m[i].z = rs(all[t] + 4u); }
+            }
+        }
+        const uint32_t foe = tj_actor((i + 1) % tj_players());
+        const int near_foe = rb(foe + 692u) == rb(a + 692u);
+        const int tx = near_foe && m[i].left % 3 == 0 && m[i].left < 30 ? rs(foe) : m[i].x, tz = near_foe && m[i].left % 3 == 0 && m[i].left < 30 ? rs(foe + 4u) : m[i].z, dx = tx - rs(a), dz = tz - rs(a + 4u);
+        uint32_t held = (dx > 30 ? 0x20u : dx < -30 ? 0x80u : 0u) | (dz > 30 ? 0x10u : dz < -30 ? 0x40u : 0u);
+        if (step % 12u < 3u) held |= m[i].held; else { static const uint32_t k[8] = {0x8000u, 0x4000u, 0x1000u, 0x4000u, 0x2000u, 0x4000u, 0u, 0x8000u}; m[i].held = k[RND(8)]; }
+        held = tj_quick(i, held);
+        const uint32_t stick = rw(a + 668u), h = rw(a + 672u), e = rw(a + 676u), t = rw(a + 680u);
+        psx_mod_write_byte(stick + 4u, held & 0x80u ? 0u : held & 0x20u ? 255u : 128u);
+        psx_mod_write_byte(stick + 5u, held & 0x10u ? 0u : held & 0x40u ? 255u : 128u);
+        ww(h, held); ww(e, held & ~m[i].was); ww(t, held != 0u);
+        m[i].was = held;
+    }
+#undef RND
+#undef seed
+#undef step
+#undef m
+}
 static int step_filter(struct CPUState* cpu, uint32_t address) {
     (void)cpu; (void)address;
     if (g_tj_half == 2) return 0;
+    heap_watch();
+    monkey(cpu);
     if (!combo_step(cpu)) return 1;
     owed_step();
     if (!tj_big_memory()) return 0;
     if (tj_kennel_step(cpu)) return 1;
+    if (!steak_step(cpu)) return 1;
     set_tag(JERRY);
     set_tag(TOM);
     set_tag(NPC);
@@ -605,7 +920,7 @@ static int step_filter(struct CPUState* cpu, uint32_t address) {
     for (int i = 2; i < tj_players(); ++i) set_tag(EXTRA(i));
     for (int i = 0; i < tj_players() && tj_players() > 2; ++i)     /* its PC left the game: out */
         if (tj_online_lost(i) && alive(i) && rw(RUNNING)) psx_mod_write_half(tj_actor(i) + 684u, 0);
-    for (int i = 0; i < tj_players() && i < 4; ++i) out_step(i);
+    for (int i = 0; i < tj_players() && i < 4; ++i) { if (!fall_step(cpu, i)) return 1; out_step(i); }
     pads();
     if (s_test && rw(TEST_PADS + 12u) >> 24) {     /* tests: {who, item, counter} brings something */
         const uint32_t t = rw(TEST_PADS + 12u), who[1] = {tj_actor((int)(t & 3u))}, k = t >> 24;
@@ -727,6 +1042,15 @@ void tj_view_columns(float* lo, float* hi) {
     *lo = (float)x0 - 4.0f;
     *hi = (float)x1 + 4.0f;
 }
+/* the view being drawn never comes on this PC's screen: online, another player's
+ * that is left out; or a frame a rollback plays again that nobody sees (what is
+ * made in it goes to the GPU at the latest two frames later) */
+int tj_view_unshown(void) {
+    static int off = -1;
+    if (off < 0) off = getenv("TJ_ALL_VIEWS") != NULL;           /* (comparison: as before) */
+    const int own = tj_online_view();
+    return !off && (tj_watch_top() || (own >= 0 && own != (int)rs(VIEW_NOW) + 2 * g_tj_pass) || psx_modrb_unseen_for(2u));
+}
 static uint32_t env_word(uint32_t env, uint32_t op) {
     const uint32_t n = rw(env) >> 24;
     for (uint32_t i = 1; i <= n && i < 16u; ++i) if (rw(env + 4u * i) >> 24 == op) return rw(env + 4u * i);
@@ -742,16 +1066,17 @@ static void place(uint32_t entry, int view) {
     int x0 = 0, x1 = 0, dx = 0;
     const int part = tile(view, &x0, &x1, &dx);
     const uint32_t e5 = env_word(env, 0xE5u);
+    ww(at + 4u, 0x1E544A40u | (uint32_t)(tj_online_view() + 1));  /* (tomjerry_over.c) the rows after it go by that view */
     if (tj_online_view() >= 0 && tj_online_view() != view) {     /* nothing of it, nor its area: that would clear the own one */
-        ww(at + 4u, 0); ww(at + 8u, 0); ww(at + 12u, e5); ww(at + 16u, 0x1D000001u);
-        add_first(entry, at, 4u);
+        ww(at + 8u, 0); ww(at + 12u, 0); ww(at + 16u, e5); ww(at + 20u, 0x1D000001u);
+        add_first(entry, at, 5u);
         return;
     }
-    ww(at + 4u, env_word(env, 0xE3u));
-    ww(at + 8u, env_word(env, 0xE4u));
-    ww(at + 12u, (e5 & ~0x7FFu) | ((e5 + (uint32_t)dx) & 0x7FFu));
-    ww(at + 16u, 0x1D000000u | (part ? (uint32_t)(x0 + 2048) << 12 | (uint32_t)(x1 + 2048) : 0u));
-    add_first(entry, at, 4u);
+    ww(at + 8u, env_word(env, 0xE3u));
+    ww(at + 12u, env_word(env, 0xE4u));
+    ww(at + 16u, (e5 & ~0x7FFu) | ((e5 + (uint32_t)dx) & 0x7FFu));
+    ww(at + 20u, 0x1D000000u | (part ? (uint32_t)(x0 + 2048) << 12 | (uint32_t)(x1 + 2048) : 0u));
+    add_first(entry, at, 5u);
 }
 static int link_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
@@ -907,6 +1232,12 @@ static void marks(struct CPUState* cpu, int view) {
         add_first(rw(HUD_LIST) + 4u, at, 8u);
     }
 }
+static struct { int of[2], health[2]; } s_true;      /* while the game's drawing of the bars runs */
+int tj_health(int i) {
+    const uint32_t a = tj_actor(i);
+    for (int k = 0; k < 2; ++k) if (a && (uint32_t)s_true.of[k] == a) return s_true.health[k];
+    return a ? rs(a + 684u) : 0;
+}
 static int hud_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     static int in;
@@ -915,6 +1246,9 @@ static int hud_filter(struct CPUState* cpu, uint32_t address) {
     const int mine = rs(me + 684u), its = rs(foe + 684u);
     int win;
     const int over = match_over(&win);
+    tj_busy(&s_true.of[0], (int)me, 0);
+    tj_busy(&s_true.of[1], (int)foe, 0);
+    s_true.health[0] = mine; s_true.health[1] = its;
     if (!over) {                         /* the game would end at the first who falls */
         if (mine <= 0) psx_mod_write_half(me + 684u, 1);
         if (its <= 0) psx_mod_write_half(foe + 684u, 1);
@@ -929,6 +1263,7 @@ static int hud_filter(struct CPUState* cpu, uint32_t address) {
     const int ok = tj_call(cpu, FN_HUD, arg, 1);
     g_tj_hud_slot = -1;
     in = 0;
+    s_true.of[0] = s_true.of[1] = 0;
     ww(TEXT_LIST, list);
     if (!ok) return 1;
     psx_mod_write_half(me + 684u, (uint16_t)mine);
@@ -966,7 +1301,7 @@ static int word_filter(struct CPUState* cpu, uint32_t address) {
         cpu->gpr[5] = 400u;                                      /* the game does the same on every PC */
     } else if (tj_players() > 2) cpu->gpr[5] = g_tj_pass ? 150u : 40u;
     cpu->gpr[4] = (uint32_t)(x + dx);
-    if (win >= 0) cpu->gpr[6] = won(view, win) ? WORD_WIN : WORD_WIN + 1u;
+    if (win >= 0) cpu->gpr[6] = won(own >= 0 ? tj_online_own() : view, win) ? WORD_WIN : WORD_WIN + 1u;
     return 0;
 }
 static int end_filter(struct CPUState* cpu, uint32_t address) {
@@ -1005,6 +1340,7 @@ static int close_filter(struct CPUState* cpu, uint32_t address) {
 static int made_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     if ((cpu->gpr[31] | 0x80000000u) != RA_PLAYERS_MADE) return 0;
+    if (tj_ready_wait(cpu)) return 1;
     s_m.on = 0;
     g_tj_pass = 0;
     if (!tj_four_wanted()) { tj_free_places(2); return 0; }
@@ -1027,6 +1363,11 @@ static int made_filter(struct CPUState* cpu, uint32_t address) {
         ww(a + 668u, p); ww(a + 672u, p + 8u); ww(a + 676u, p + 12u); ww(a + 680u, p + 16u);
         psx_mod_write_half(p + 4u, 0x8080u);
         psx_mod_write_byte(a + 713u, 0);
+    }
+    /* each one's health at the start: the game gave it by the side */
+    for (int i = 0; i < g_tj_four.n; ++i) {
+        const uint16_t h = (uint16_t)(10 * tj_cast_health(i));
+        psx_mod_write_half(tj_actor(i) + 684u, h); psx_mod_write_half(tj_actor(i) + 686u, h);
     }
     /* side by side; from a level's own starting places, beside the first two */
     const int x0 = rs(JERRY), x1 = rs(TOM), own = (x0 != -400 && x0 != 200) || (x1 != -400 && x1 != 200);
@@ -1059,8 +1400,35 @@ static int made_filter(struct CPUState* cpu, uint32_t address) {
     fflush(stdout);
     return 0;
 }
+/* (thing, room): a thing goes for good. The game gives back what goes with it (+240, a shadow)
+ * before it has looked whether the thing is in that room at all; the thing itself only if it
+ * is. Called twice for the same one, or with another room, the shadow's memory was given back
+ * twice: the allocator then took all the free memory for used, and the match ended minutes
+ * later as somebody walked into a room. Not in the room: nothing to do. */
+#define FN_GONE     0x8005009Cu
+static int gone_filter(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    const uint32_t thing = cpu->gpr[4], room = cpu->gpr[5];
+    static int watch = -1;
+    static uint32_t was[64][3], wi;
+    if (watch < 0) watch = getenv("TJ_HEAP") != NULL;
+    if (room >= 0x80000000u) {
+        uint32_t o = rw(room + 816u);
+        for (int n = 0; o >= 0x80000000u && n < 4096; o = rw(o + 212u), ++n) if (o == thing) { if (watch) { was[wi & 63u][0] = thing; was[wi & 63u][1] = rw(0x8006B104u); was[wi++ & 63u][2] = cpu->gpr[31]; } return 0; }
+    }
+    if (watch) {
+        for (uint32_t k = 1; k <= 64u; ++k) if (was[(wi - k) & 63u][0] == thing) { fprintf(stdout, "TOMJERRY GONE: it went before at step %u, from %08X\n", was[(wi - k) & 63u][1], was[(wi - k) & 63u][2]); break; }
+        fprintf(stdout, "TOMJERRY GONE: step %u: %08X (kind %u class %X state %u, its room %08X, with it %08X) is not in room %08X, from %08X; players in %u %u, hands %08X %08X\n", rw(0x8006B104u), thing, rb(thing + 237u), rw(thing + 232u), rb(thing + 236u), rw(thing + 216u), rw(thing + 240u), room, cpu->gpr[31], rb(tj_actor(0) + 692u), rb(tj_actor(1) + 692u), rw(tj_actor(0) + 368u), rw(tj_actor(1) + 368u));
+        fflush(stdout);
+        static int as_was = -1;
+        if (as_was < 0) as_was = getenv("TJ_GONE_OLD") != NULL;
+        if (as_was) return 0;
+    }
+    return 1;
+}
 static int free_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
+    tj_kennel_forget();
     if (!s_m.on) return 0;
     for (int i = 2; i < tj_players(); ++i) {
         const uint32_t a = EXTRA(i), out[2] = {a, rb(a + 692u)};
@@ -1115,7 +1483,7 @@ void tj_four_activate(void) {
         s_test = 1;
         TjFour f = g_tj_four;
         if (sscanf(t, "%d:%d,%d,%d,%d:%d", &f.n, &f.pick[0], &f.pick[1], &f.pick[2], &f.pick[3], &f.teams) >= 1) {
-            for (int i = 0; i < 4; ++i) { f.skin[i] = f.pick[i] / 10 % 7; f.pick[i] = f.pick[i] % 10 % 5; }      /* (tens: the costume) */
+            for (int i = 0; i < 4; ++i) { const int v = f.pick[i]; f.skin[i] = v > 899 ? 10 + v % 10 : v / 10 % 10; f.pick[i] = v > 899 ? 9 : v > 799 ? 10 : v > 699 ? -7 : v > 599 ? -6 : v > 499 ? -5 : v > 399 ? -4 : v > 299 ? -3 : v > 199 ? 9 : v % 10 == 9 ? v > 99 ? -2 : -1 : v % 10; }      /* (tens: the costume; above 99: tomjerry_more.h) */
             g_tj_four = f;
         }
     }
@@ -1127,13 +1495,14 @@ void tj_four_activate(void) {
     tj_state_add_more(&g_tj_making, sizeof g_tj_making);
     tj_state_add_more(s_place_was, sizeof s_place_was);
     tj_state_add_more(&s_place_at, sizeof s_place_at);
+    if (getenv("TJ_MONKEY")) tj_state_add_more(&s_monkey, sizeof s_monkey);
     tj_state_add(s_small, sizeof s_small);
 }
 
 PSX_MOD_CONSTRUCTOR(tomjerry_four_register) {
     static const struct { uint32_t at; PSXModFunctionFilterCallback fn; } k[] = {
         {FN_PLAYERS_MADE, made_filter}, {FN_WHO, who_filter}, {FN_BY_KIND, kind_filter}, {FN_OTHER, other_filter}, {FN_ENTER, enter_filter},
-        {FN_LIST_OUT, list_out_filter}, {FN_HIT, hit_filter}, {FN_HURT, hurt_filter}, {FN_DAMAGE, damage_filter}, {FN_PROTECT, protect_filter}, {FN_LINK, link_filter}, {FN_HUD, hud_filter},
+        {FN_GONE, gone_filter}, {FN_LIST_OUT, list_out_filter}, {FN_HIT, hit_filter}, {FN_HURT, hurt_filter}, {FN_DAMAGE, damage_filter}, {FN_POWER, power_filter}, {FN_PROTECT, protect_filter}, {FN_LINK, link_filter}, {FN_HUD, hud_filter},
         {FN_RESULT, result_filter}, {FN_END, end_filter}, {FN_FREE_ALL, free_filter}, {FN_CLOSE, close_filter}, {FN_STEP, step_filter},
         {FN_MARGIN, margin_filter}, {0x80049020u, word_filter}, {FN_GOAL_SHOW, show_filter}, {0x80049C38u, score_filter}, {0x80049EACu, score_filter}, {0x8004A0DCu, score_filter}, {0x800418A0u, make_filter}, {0x8003EC84u, view_filter}, {0x80040DC8u, camera_filter}, {FN_PAUSE, pause_filter}, {FN_BED, bed_filter}};
     for (unsigned i = 0; i < sizeof k / sizeof *k; ++i) (void)psx_mod_register_function_filter_plugin(PLUGIN, k[i].at, k[i].fn);

@@ -28,7 +28,7 @@ default_enabled = false
 [[feature]]
 id = "italian-text-fix"
 name = "Italian text fix"
-description = "Shows \"SI\" correctly in the Italian menus. The original text uses an accented I that the game's font does not have, so it appeared as an orange block."
+description = "Shows \"SI\" and \"VELOCITA\" (with its accent) correctly in Italian. The original texts use accented letters that the game's font does not have: an orange block, or nothing."
 group = "Fixes"
 default_enabled = true
 
@@ -280,6 +280,81 @@ label = "Bar and percentage"
 
 [[option]]
 feature = "widescreen"
+id = "language"
+label = "Language"
+description = "The language the game starts in: its page at the start is left out. It can still be changed in the game, under OPTIONS."
+group = "Game"
+type = "choice"
+default = "ask"
+
+[[option.choice]]
+value = "ask"
+label = "Ask at the start"
+
+[[option.choice]]
+value = "en"
+label = "English"
+
+[[option.choice]]
+value = "fr"
+label = "Français"
+
+[[option.choice]]
+value = "de"
+label = "Deutsch"
+
+[[option.choice]]
+value = "es"
+label = "Español"
+
+[[option.choice]]
+value = "it"
+label = "Italiano"
+
+[[option.choice]]
+value = "nl"
+label = "Nederlands"
+
+[[option.choice]]
+value = "da"
+label = "Dansk"
+
+[[option]]
+feature = "widescreen"
+id = "quick_throw"
+label = "Throwing"
+description = "Square, triangle or circle throws the thing at once, instead of taking it into the hand for X to throw. Every PC has its own choice."
+group = "Controls"
+type = "choice"
+default = "two"
+
+[[option.choice]]
+value = "two"
+label = "Take, then X"
+
+[[option.choice]]
+value = "one"
+label = "One button"
+
+[[option]]
+feature = "widescreen"
+id = "quick_trap"
+label = "Putting traps down"
+description = "Square, triangle or circle puts the trap on the floor at once, instead of taking it into the hand for X to put down. Every PC has its own choice."
+group = "Controls"
+type = "choice"
+default = "two"
+
+[[option.choice]]
+value = "two"
+label = "Take, then X"
+
+[[option.choice]]
+value = "one"
+label = "One button"
+
+[[option]]
+feature = "widescreen"
 id = "menu_demo"
 label = "Demo in the main menu"
 description = "In the original game a demo match starts when the main menu is left alone for a while. Here the menu waits for you, unless you ask for the demo."
@@ -311,6 +386,23 @@ label = "High definition"
 [[option.choice]]
 value = "original"
 label = "Original textures"
+
+[[option]]
+feature = "widescreen"
+id = "rooms"
+label = "House and objects"
+description = "New graphics draws the rooms, the furniture, the traps and what one throws as models of high detail, with light and shadows (tj_data/ROOMS; Vulkan and OpenGL). It asks more of the graphics card. It can be changed at any time, and online every PC has its own choice."
+group = "Display"
+type = "choice"
+default = "fine"
+
+[[option.choice]]
+value = "fine"
+label = "New graphics"
+
+[[option.choice]]
+value = "original"
+label = "Original graphics"
 
 [[option]]
 feature = "widescreen"
@@ -640,6 +732,15 @@ target = "disc_user"
 offset = 320421                 # LBA 156: pause menu "SÌ"
 expected = "cc"
 replace = "49"
+
+# "VELOCITÀ" of the power-up's message: the match's letters have this one only as 0xE0,
+# and drew nothing in its place.
+[[patch]]
+feature = "italian-text-fix"
+target = "disc_user"
+offset = 322059                 # LBA 157: "AUMENTO VELOCITÀ nella stanza"
+expected = "c0"
+replace = "e0"
 
 [[plugin]]
 feature = "dpad-movement"

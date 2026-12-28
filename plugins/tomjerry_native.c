@@ -25,6 +25,7 @@
 #include "mod_plugins.h"
 #include "tomjerry_state.h"
 #include <stdlib.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <math.h>
 #include <time.h>
@@ -47,7 +48,11 @@ extern void gte_write_ctrl(struct CPUState* cpu, uint8_t reg, uint32_t val);
  * views in a full room they were more than half of all, each one built,
  * written, carried by the DMA and read again only to be thrown away. */
 static float s_col_lo = -1e9f, s_col_hi = 1e9f;
-static void view_columns(void) { tj_view_columns(&s_col_lo, &s_col_hi); }
+/* The view being drawn will never be on this PC's screen: its cameras, bones and
+ * hands are worked out as always, its polygons are not made at all. Online they
+ * were, for two or three views of others, only to be thrown away. */
+static int s_unshown;
+static void view_columns(void) { tj_view_columns(&s_col_lo, &s_col_hi); s_unshown = tj_view_unshown(); }
 
 extern int tj_level_slots;   /* tomjerry_levels.c: above 239 the big model table is in use */
 
@@ -83,7 +88,7 @@ typedef struct {
 } Vtx;
 /* the projection of the model being drawn, for points inside its quads */
 static struct { int on; float ofx, ofy, h, xs; } s_proj;
-static Vtx s_v[MAX_VERTS];
+static Vtx s_v[MAX_VERTS > 12000 ? MAX_VERTS : 12000];      /* (12000: HD_POINTS) */
 
 static void native_state(void);
 static void native_activate(void) {
@@ -774,11 +779,205 @@ static uint32_t end_caps(uint32_t prim, uint32_t ot, uint32_t model, uint32_t vs
     return prim;
 }
 
+/* ---- Models kept on the graphics card (Vulkan) ---------------------------
+ * A room or a piece of furniture never changes: its faces, with the fixes made
+ * here (layered_faces, art_patch, solid_speck), are given to the card once and
+ * a draw is the camera and the doorways. A model with faces that let light
+ * through (glass, water) stays polygons: what of it is drawn before them and
+ * what after is seen, and that is the ordering table's to say. Found again by the model's own bytes: a level
+ * loaded over another one's memory makes new ones. TJ_OLD_ROOMS=1: as before. */
+#include "tomjerry_rooms.h"
+typedef struct { uint32_t model, sig, id, used; int semi, loose; FineModel *fine, *part; float lo[3], hi[3]; } KeptRoom;
+static KeptRoom s_keptroom[1024];
+static int s_rooms_kept = -1;
+static int s_new_log;                /* test (TJ_READY_LOG): says when a model is made */
+static int preview_hidden(int nv, uint32_t model, int sec, int face);
+
+static uint32_t bytes_sig(uint32_t at, uint32_t n, uint32_t sig) {
+    const uint32_t a = at & g_psx_ram_mask;
+    if ((at & 0x5F800000u) || a + n > g_psx_ram_mask) return 0;
+    uint64_t h = sig;
+    for (uint32_t i = 0; i + 8u <= n; i += 8u) {
+        uint64_t w;
+        memcpy(&w, g_psx_ram + a + i, 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+    }
+    return (uint32_t)(h ^ h >> 32);
+}
+
+/* back: as seen through a doorway (the order there is the model's own, here the
+ * ordering table's: the last of a slot is drawn first); NULL: not to be had */
+static const KeptRoom* kept_room(uint32_t model, uint32_t vs, int nv, int dx, int dz, int back) {
+    if (s_rooms_kept < 0) s_rooms_kept = !getenv("TJ_OLD_ROOMS");
+    const int keeps = psx_mod_native_room_supported();      /* (OpenGL: only what is in high detail) */
+    if (!s_rooms_kept || (!keeps && !fine_ready()) || nv <= 0) return NULL;
+    int lay_base[4], n[4], total = 0;
+    uint32_t sig = 2166136261u + (fine_ready() ? 0x5A5A0000u : 0u) + (uint32_t)back + 2u * (uint32_t)(dx & 0xFFFF) + ((uint32_t)dz << 17);
+    s_last_layers = NULL;
+    const uint8_t* lay = layered_faces(model, vs, nv, lay_base);
+    const uint32_t colors = model + 8u + psx_mod_read_word(model + 28u);
+    sig = bytes_sig(vs + 8u, 8u * (uint32_t)nv, sig);
+    for (int sec = 0; sec < 4; ++sec) {
+        const uint32_t s = model + psx_mod_read_word(model + 12u + 4u * (uint32_t)sec);
+        n[sec] = (int16_t)psx_mod_read_half(s + 4u);
+        if (n[sec] < 0 || n[sec] > 4096) return NULL;
+        total += n[sec];
+        sig = bytes_sig(s, 8u + (sec & 1 ? 20u : 16u) * (uint32_t)n[sec], sig);
+    }
+    if (n[2] + n[3]) sig = bytes_sig(colors, 4u * (uint32_t)nv, sig);
+    if (!sig || !total) return NULL;
+    static uint32_t s_used;
+    KeptRoom* k = NULL;
+    for (uint32_t i = 0; i < 8u; ++i) {            /* the longest unused of its eight places goes */
+        KeptRoom* q = &s_keptroom[((sig ^ model >> 4) + i) & 1023u];
+        if (q->model == model && q->sig == sig && (!q->id || psx_mod_native_room_model_ok(q->id))) { q->used = ++s_used; return q->semi ? NULL : q; }
+        if (!k || q->used < k->used) k = q;
+    }
+
+    PSXModRoomFace* faces = (PSXModRoomFace*)calloc((size_t)total, sizeof *faces);
+    if (!faces) return NULL;
+    const uint16_t (*uvfix)[5] = s_last_layers && lay ? (const uint16_t(*)[5])s_last_layers->uv : NULL;
+    const int nogrid = !back && nv == 105 && n[0] == 70 && n[1] == 33;     /* the hammock */
+    FineModel* const fine = fine_of(model, vs, nv, n);
+    k->model = model; k->sig = sig; k->id = 0; k->used = ++s_used; k->semi = !keeps && !fine; k->loose = 0; k->fine = fine; k->part = fine ? fine_part(fine, fine_frame(model)) : NULL;
+    if (k->semi) { free(faces); return NULL; }
+    for (int a = 0; a < 3; ++a) { k->lo[a] = 1e9f; k->hi[a] = -1e9f; }
+    int count = 0;
+    for (int sec = 0; sec < 4; ++sec) {
+        const int quad = sec & 1, shaded = sec >> 1, nvx = quad ? 4 : 3;
+        const uint32_t s = model + psx_mod_read_word(model + 12u + 4u * (uint32_t)sec);
+        for (int f = 0; f < n[sec]; ++f) {
+            const uint32_t e = s + 8u + (quad ? 20u : 16u) * (uint32_t)f;
+            const uint32_t w8 = psx_mod_read_word(e + 8u), w12 = psx_mod_read_word(e + 12u);
+            const uint8_t code = !quad && !shaded ? (uint8_t)(w12 >> 24) : 0x2C;
+            /* (nor one whose textures are in the second memory: the clut's bit 15) */
+            const int stays = fine ? fine_keeps(fine, sec, f) : 1;
+            if (!stays) continue;
+            if ((code & 2) || !(code & 4) || (w8 >> 31)) { k->semi = 1; free(faces); return NULL; }
+            if (back && preview_hidden(nv, model, sec, f)) continue;
+            PSXModRoomFace o;
+            memset(&o, 0, sizeof o);
+            int vi[4], ok = 1;
+            for (int c = 0; c < nvx; ++c) {
+                vi[c] = psx_mod_read_half(e + 2u * (uint32_t)c) >> 3;
+                if (vi[c] >= nv) { ok = 0; break; }
+                const uint32_t v = vs + 8u + 8u * (uint32_t)vi[c];
+                for (uint32_t a = 0; a < 3; ++a) o.at[c][a] = (int16_t)psx_mod_read_half(v + 2u * a);
+                o.at[c][0] = (int16_t)(o.at[c][0] + dx);
+                o.at[c][2] = (int16_t)(o.at[c][2] + dz);
+                o.color[c] = shaded ? psx_mod_read_word(colors + 4u * (uint32_t)vi[c]) & 0xFFFFFFu : 0x808080u;
+            }
+            if (!ok) continue;
+            o.uv[0] = (uint16_t)w8; o.uv[1] = (uint16_t)w12;
+            o.uv[2] = psx_mod_read_half(e + (quad ? 16u : 6u));
+            if (quad) o.uv[3] = psx_mod_read_half(e + 18u);
+            o.clut = (uint16_t)(w8 >> 16);
+            o.tpage = (uint16_t)(w12 >> 16);
+            const int at = lay_base[sec] + f;
+            if (uvfix && uvfix[at][4]) {
+                for (int c = 0; c < nvx; ++c) o.uv[c] = uvfix[at][c];
+                o.clut = uvfix[at][4];
+            }
+            solid_speck(o.uv, nvx);
+            if (nogrid && o.clut == 0x0C7Du) o.clut = 0x0C3Eu;
+            o.n = (uint8_t)nvx;
+            o.raw = code & 1;
+            o.exact = stays == 2 || (lay && !lay[at]);
+            o.grid = 1;
+            if (quad && !nogrid) {
+                for (int c = 0; c < 4; ++c) {                /* bend_err reads the projected corners: the model's own do */
+                    s_v[vi[c]].vx = o.at[c][0]; s_v[vi[c]].vy = o.at[c][1]; s_v[vi[c]].z = o.at[c][2];
+                }
+                const float err = bend_err(vi, o.uv);
+                o.grid = err >= 1.0f ? 3 : err >= 0.25f ? 2 : 1;
+            }
+            for (int c = 0; c < nvx; ++c)
+                for (int a = 0; a < 3; ++a) {
+                    if (o.at[c][a] < k->lo[a]) k->lo[a] = o.at[c][a];
+                    if (o.at[c][a] > k->hi[a]) k->hi[a] = o.at[c][a];
+                }
+            faces[count++] = o;
+        }
+    }
+    for (int a = 0; a < 3 && fine; ++a) {
+        const float by = (float)(a == 0 ? dx : a == 2 ? dz : 0);
+        if (fine->lo[a] + by < k->lo[a]) k->lo[a] = fine->lo[a] + by;
+        if (fine->hi[a] + by > k->hi[a]) k->hi[a] = fine->hi[a] + by;
+    }
+    if (!back)
+        for (int i = 0, j = count - 1; i < j; ++i, --j) { const PSXModRoomFace t = faces[i]; faces[i] = faces[j]; faces[j] = t; }
+    if (s_new_log) { printf("TJ ROOM NEW step %u back %d model %08X faces %d\n", psx_mod_read_word(0x8006B104u), back, model, count); fflush(stdout); }
+    if (count && !keeps) k->loose = 1;      /* its faces that stay: as polygons */
+    else if (count) k->id = psx_mod_native_room_model(faces, (uint32_t)count);
+    free(faces);
+    return !count || k->id ? k : NULL;
+}
+
+static void room_cuts(PSXModNativeRoom* o, int ncuts);
+static void room_camera(PSXModNativeRoom* o, const int64_t* r, int64_t tx, int64_t ty, int64_t tz, float ofx, float ofy, float h, float xs) {
+    memset(o, 0, offsetof(PSXModNativeRoom, cone));
+    for (int a = 0; a < 3; ++a) {
+        for (int b = 0; b < 3; ++b) o->rt[a][b] = (int32_t)r[3 * a + b];
+        o->rt[a][3] = (int32_t)(a == 0 ? tx : a == 1 ? ty : tz);
+    }
+    o->ofx = ofx; o->ofy = ofy; o->h = h; o->xs = xs;
+}
+static uint32_t link_word(uint32_t prim, uint32_t entry, uint32_t word) {
+    if (!word) return prim;
+    psx_mod_write_word(prim, psx_mod_read_word(entry) | 0x01000000u);
+    psx_mod_write_word(prim + 4u, word);
+    psx_mod_write_word(entry, prim);
+    return prim + 8u;
+}
+
+/* What someone holds is drawn with the matrix their hand was drawn with, whether or not the
+ * body is drawn in this view: while it flashes (every other step) it is not, nor in the
+ * reactions whose model has no hand, and the weapon alone hung in the air where the hand
+ * had been, seen from where the camera had been. Without its hand it is not drawn. */
+#define FN_VIEW     0x8003EC84u      /* (view): its drawing begins */
+#define HELD        2u               /* +236 */
+static uint32_t s_view_no = 1, s_hand_no[4];
+/* tomjerry_top.h, further down */
+static int s_topping;                /* the level from above is being drawn */
+static float s_top_r[9], s_top_t[3];
+static void top_picture(struct CPUState* cpu, uint32_t view);
+static void top_thing(uint32_t o, uint32_t model, int kind, const int64_t* r, const int64_t* at);
+static int view_begin_filter(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    top_picture(cpu, cpu->gpr[4] & 0xFFFFu);
+    ++s_view_no;
+    return 0;
+}
+static void hand_drawn(uint32_t matrix) {
+    for (int i = 0; i < tj_players() && i < 4; ++i)
+        if (matrix - tj_actor(i) - 592u < 64u) s_hand_no[i] = s_view_no;
+}
+static int no_hand(uint32_t o) {
+    static int log = -1;
+    if (log < 0) log = getenv("TJ_HAND_LOG") != NULL;
+    if (psx_mod_read_byte(o + 236u) != HELD) return 0;
+    for (int i = 0; i < tj_players() && i < 4; ++i) {
+        const uint32_t a = tj_actor(i);
+        if (psx_mod_read_word(a + 368u) != o) continue;
+        const int none = s_hand_no[i] != s_view_no;
+        if (log && none) { fprintf(stdout, "HAND: player %d, movement %u, flash %u %u, health %d: weapon %u without a hand\n", i + 1, psx_mod_read_byte(a + 247u),
+            psx_mod_read_byte(a + 711u), psx_mod_read_byte(a + 712u), (int16_t)psx_mod_read_half(a + 684u), psx_mod_read_byte(o + 237u)); fflush(stdout); }
+        return none && log != 2;
+    }
+    if (log) { fprintf(stdout, "HAND: weapon %u held by nobody\n", psx_mod_read_byte(o + 237u)); fflush(stdout); }
+    return 0;
+}
+
 static int draw_model_filter(struct CPUState* cpu, uint32_t address) {
     if (s_on) view_columns();
     const int flat = (address & 0x1FFFFFFFu) == (FN_DRAW_FLAT & 0x1FFFFFFFu);
     if (!s_on || !psx_mod_native_supported()) return 0;
-    const uint32_t model = cpu->gpr[4], ot = cpu->gpr[5], box = cpu->gpr[6];
+    const uint32_t model = cpu->gpr[4], ot = cpu->gpr[5], box = cpu->gpr[6], from = cpu->gpr[31] | 0x80000000u;
+    /* (the object the model is of: its box is in it) */
+    if ((from == 0x8003F854u || from == 0x8003F8D4u) &&
+        tj_trap_unseen(box - 144u, (psx_mod_read_half(0x8006B108u) & 1) + 2 * g_tj_pass)) { cpu->gte_ctrl[29] = 1365u; return 1; }
+    if (from == 0x8003F854u && no_hand(box - 144u)) { cpu->gte_ctrl[29] = 1365u; return 1; }
     set_layer_bias(ot);
     /* the flat variant fills the decal OT (rugs, traps on the floor), linked
      * right after the floor's and before shadows, furniture and characters:
@@ -797,6 +996,11 @@ static int draw_model_filter(struct CPUState* cpu, uint32_t address) {
     const float ofx = (float)(int32_t)c[24] / 65536.0f, ofy = (float)(int32_t)c[25] / 65536.0f;
     const float h = (float)(c[26] & 0xFFFFu), xs = psx_mod_gte_x_scale();
     cpu->gte_ctrl[29] = 1365u;   /* ZSF3, as the original leaves it */
+    if (from == 0x8003F854u && tj_watch_top()) {
+        const int64_t at[3] = {tx, ty, tz};
+        top_thing(box - 144u, model, (int8_t)psx_mod_read_byte(psx_mod_read_word(0x8006CA20u + 4u * (psx_mod_read_half(0x8006B108u) & 1u)) + 692u), r, at);
+    }
+    if (s_unshown) return 1;
 
     /* the game skips a model whose box is off screen; native only skips one
      * wholly behind the camera (the widescreen view sees past the 4:3 edges) */
@@ -815,7 +1019,13 @@ static int draw_model_filter(struct CPUState* cpu, uint32_t address) {
     if (nv > MAX_VERTS) nv = MAX_VERTS;
     int dx;
     const int dz = model_shift(model, nv, &dx);
-    for (int32_t i = 0; i < nv; ++i) {
+    const KeptRoom* kept = NULL;
+    if (flat) {                        /* (a rug in high detail) */
+        if (fine_ready()) kept = kept_room(model, vs, nv, dx, dz, 0);
+        if (kept && !kept->fine) kept = NULL;
+    } else kept = kept_room(model, vs, nv, dx, dz, 0);
+    const int loose = kept && kept->loose;
+    for (int32_t i = 0; i < nv && (!kept || loose); ++i) {
         const uint32_t e = vs + 8u + 8u * (uint32_t)i;
         int64_t x = (int16_t)psx_mod_read_half(e), y = (int16_t)psx_mod_read_half(e + 2u),
                 z = (int16_t)psx_mod_read_half(e + 4u);
@@ -842,6 +1052,26 @@ static int draw_model_filter(struct CPUState* cpu, uint32_t address) {
     if (!flat) shell_begin(cpu, model);
     uint32_t prim = psx_mod_read_word(PRIM_PTR);
     const uint32_t colors = model + 8u + psx_mod_read_word(model + 28u);
+    if (kept && (kept->id || kept->fine)) {
+        PSXModNativeRoom o;
+        room_camera(&o, r, tx, ty, tz, ofx, ofy, h, xs);
+        o.bias = flat ? 30000.0f : s_zbias;
+        room_cuts(&o, s_ncuts);
+        for (int side = 0; side < 2; ++side) {
+            o.bd[2 * side] = (float)s_bd_on[side];
+            o.bd[2 * side + 1] = s_bd_x[side];
+            memcpy(o.bd_plane[side], s_bd_pl[side], sizeof o.bd_plane[side]);
+        }
+        if (prim_room(prim + 16u)) {
+            /* drawn before everything of this table: the depth buffer does the
+             * sorting, and between two of them the table's rule stays */
+            const uint32_t base = psx_mod_read_word(LAYER_OT);
+            const uint32_t entry = flat ? ot + 8u : (ot >= base && ot < base + 0x1000u ? base : ot) + 4u * 767u;
+            if (kept->id) prim = link_word(prim, entry, psx_mod_native_room(kept->id, &o));
+            if (kept->fine) prim = link_word(prim, entry, fine_word(kept->fine, &o, dx, dz));
+            if (kept->part) prim = link_word(prim, entry, fine_word(kept->part, &o, dx, dz));
+        }
+    }
     int lay_base[4];
     s_last_layers = NULL;
     const uint8_t* lay = flat ? NULL : layered_faces(model, vs, nv, lay_base);
@@ -849,13 +1079,15 @@ static int draw_model_filter(struct CPUState* cpu, uint32_t address) {
     const uint32_t flags_was = s_flags;
     s_nogrid = nv == 105 && (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 12u) + 4u) == 70 &&
                (int16_t)psx_mod_read_half(model + psx_mod_read_word(model + 16u) + 4u) == 33;
-    for (int sec = 0; sec < 4; ++sec) {
+    for (int sec = 0; sec < (kept && !kept->loose ? 0 : 4); ++sec) {
         const int quad = sec & 1, shaded = sec >> 1, nvx = quad ? 4 : 3;
         const uint32_t s = model + psx_mod_read_word(model + 12u + 4u * (uint32_t)sec);
         const int32_t n = (int16_t)psx_mod_read_half(s + 4u);
         const uint32_t size = quad ? 20u : 16u;
         for (int32_t f = 0; f < n; ++f) {
             const uint32_t e = s + 8u + size * (uint32_t)f;
+            const int stays = loose ? fine_keeps(kept->fine, sec, f) : 1;
+            if (!stays) continue;
             int vi[4];
             for (int k = 0; k < nvx; ++k) vi[k] = psx_mod_read_half(e + 2u * (uint32_t)k) >> 3;
             const uint32_t w8 = psx_mod_read_word(e + 8u), w12 = psx_mod_read_word(e + 12u);
@@ -882,7 +1114,7 @@ static int draw_model_filter(struct CPUState* cpu, uint32_t address) {
             uint8_t code;
             if (!quad && !shaded) code = (uint8_t)(w12 >> 24);   /* the model's own (semi) */
             else code = quad ? (shaded ? 0x3C : 0x2C) : 0x34;
-            if (lay && flags_was == PSX_MOD_NATIVE_ORDERED && !lay[lay_base[sec] + f]) s_flags = PSX_MOD_NATIVE_EXACT;
+            if (flags_was == PSX_MOD_NATIVE_ORDERED && (stays == 2 || (lay && !lay[lay_base[sec] + f]))) s_flags = PSX_MOD_NATIVE_EXACT;
             /* the hammock's cloth underneath (palette 0xC7D, a shade darker)
              * is only ever seen as a sliver along the sagging edge, a dark
              * line coming and going as the camera moves: the top's blue */
@@ -1845,6 +2077,18 @@ static int cam_margin(int d) {
         if (key >= d) break;
     }
     return (int16_t)psx_mod_read_half(pick + 6u);
+}
+
+/* how far before the room's back wall it stands, beyond the room's half depth */
+static int cam_far(int d) {
+    uint32_t e = CAM_MARGINS, pick = CAM_MARGINS;
+    for (int k = 0; k < 64; ++k, e += 8u) {
+        const int key = (int16_t)psx_mod_read_half(e);
+        if (key == -1) break;
+        if (d >= key) pick = e;
+        if (key >= d) break;
+    }
+    return (int16_t)psx_mod_read_half(pick + 4u);
 }
 
 /* x of wall w at depth z (its polyline), or 0 when it does not reach it */
@@ -3098,6 +3342,35 @@ static int shadow_filter(struct CPUState* cpu, uint32_t address) {
     return 1;
 }
 
+/* What is spilt on the floor (+232: 8) is a round blot, but the game's test takes the square
+ * round it and the square round the whole character: near a corner one slipped on it a good
+ * step away. Here the feet have to be on the blot: the ellipse in its square (the corners as
+ * the game has them, turned), and a little for the feet. */
+#define CORNERS     144u             /* 4 of 8 bytes: s16 x, y, z from the thing's place */
+#define CORNER_WAY  0x8003BF34u      /* u16 x 4: in this order they go round */
+#define FEET        20.0f
+static int beside_puddle(uint32_t what, uint32_t who) {
+    if (!(psx_mod_read_word(what + 232u) & 8u) || tj_actor_slot(who) < 0) return 0;
+    const uint32_t kind = psx_mod_read_byte(what + 237u);
+    if (kind != 5u && kind != 7u && kind != 24u && kind != 48u) return 0;
+    float x[4], z[4], mx = 0, mz = 0;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const uint32_t c = what + CORNERS + 8u * (psx_mod_read_half(CORNER_WAY + 2u * i) & 3u);
+        x[i] = (float)(int16_t)psx_mod_read_half(c); z[i] = (float)(int16_t)psx_mod_read_half(c + 4u);
+        mx += 0.25f * x[i]; mz += 0.25f * z[i];
+    }
+    const float px = (float)((int16_t)psx_mod_read_half(who) - (int16_t)psx_mod_read_half(what)) - mx;
+    const float pz = (float)((int16_t)psx_mod_read_half(who + 4u) - (int16_t)psx_mod_read_half(what + 4u)) - mz;
+    float far2 = 0;
+    for (int k = 0; k < 2; ++k) {
+        const float ex = 0.5f * (x[k + 1] - x[k]), ez = 0.5f * (z[k + 1] - z[k]), l = sqrtf(ex * ex + ez * ez);
+        if (l < 1.0f) return 0;
+        const float a = (px * ex + pz * ez) / (l * (l + FEET));
+        far2 += a * a;
+    }
+    return far2 > 1.0f;
+}
+
 /* 0x80045468(a, b, ..): do two objects touch? Not when one is well above
  * the other */
 static int contact_filter(struct CPUState* cpu, uint32_t address) {
@@ -3108,6 +3381,8 @@ static int contact_filter(struct CPUState* cpu, uint32_t address) {
         cpu->gpr[2] = 0;
         return 1;
     }
+    if (tj_trap_spares(cpu->gpr[4], cpu->gpr[5])) { cpu->gpr[2] = 0; return 1; }
+    if (beside_puddle(cpu->gpr[4], cpu->gpr[5]) || beside_puddle(cpu->gpr[5], cpu->gpr[4])) { cpu->gpr[2] = 0; return 1; }
     const int near = tj_blow_near(cpu->gpr[4], cpu->gpr[5]);
     if (near) cpu->gpr[2] = 1;
     if (!s_nsurfs) return near;
@@ -3157,15 +3432,23 @@ static int camera_filter(struct CPUState* cpu, uint32_t address) {
     if (!rm) return 0;
     const uint32_t grid = psx_mod_read_word(rm);
     const int w = psx_mod_read_half(grid), d = psx_mod_read_half(grid + 2u);
-    if (w < 13) return 0;                               /* the game centres small rooms */
     const float hw = (float)((w * 87) >> 1), hd = (float)((d * 87) >> 1);
     /* the margin is for 4:3; a wider screen sees more */
     const float xs = psx_mod_gte_x_scale();
     const float wide = 1.0f + (float)psx_mod_widescreen_x_margin() / 256.0f;     /* (native wide does not squeeze: xs is 1) */
-    const float m = (float)cam_margin(d) * wide / (xs > 0.05f ? xs : 1.0f) * tj_view_share();
+    const float m0 = (float)cam_margin(d) * wide / (xs > 0.05f ? xs : 1.0f) * tj_view_share();
     const uint32_t cam = CAMERAS + 32u * (uint32_t)idx;
     const float zc = -(float)(int16_t)psx_mod_read_half(cam + 12u);  /* the camera's depth */
+    /* The close-up (caught in a trap, slipped, ..): the game's margins are for the camera
+     * where it always stands. Closer it sees less, so it may go further to the sides; kept
+     * within them a wide screen's camera went up to the middle of the room, and whoever was
+     * hurt was not in the picture. (1: where it always stands.) */
+    const float zn = -((float)cam_far(d) + (float)((d * 87) >> 1));
+    const float close = zn < hd ? fminf(1.0f, fmaxf(0.2f, (hd - zc) / (hd - zn))) : 1.0f;
+    const int closer = close < 0.98f;
+    if (w < 13 && !closer) return 0;                    /* the game centres small rooms */
     const float ax = (float)(int16_t)psx_mod_read_half(view), az = (float)(int16_t)psx_mod_read_half(view + 4u);
+    const float m = m0 * close;
     float lo = -hw + m, hi = hw - m;                    /* the camera's x range (world): no black past the end walls */
     for (int k = 0; k < s_nwalls; ++k) {
         const Wall* wl = &s_walls[k];
@@ -3182,9 +3465,17 @@ static int camera_filter(struct CPUState* cpu, uint32_t address) {
             else lo = fmaxf(lo, px + wl->half + see);
         }
     }
-    const float cx = -(float)(int16_t)psx_mod_read_half(cam + 8u);
+    const float game_x = -(float)(int16_t)psx_mod_read_half(cam + 8u);
+    float cx = game_x;
+    /* the game's own stops short of the room's ends as when it stands far (at 0 in a small
+     * room): the closer, the more it goes to the character itself */
+    if (closer) cx += (ax - cx) * fminf(1.0f, (1.0f - close) * 3.5f);
     float nx = lo > hi ? 0.5f * (lo + hi) : fminf(fmaxf(cx, lo), hi);
-    if (fabsf(nx - cx) >= 0.5f) {
+    if (closer) {                                       /* and whoever it is about is in it, whatever the walls */
+        const float see = fmaxf(0.0f, m * (az - zc) / (hd - zc) * 0.75f - 40.0f), in = fminf(fmaxf(nx, ax - see), ax + see);
+        nx += (in - nx) * fminf(1.0f, (1.0f - close) * 5.0f);     /* bit by bit as it comes closer */
+    }
+    if (fabsf(nx - game_x) >= 0.5f) {
         CamKeep* k = &s_cam_keep[idx];
         if (!k->on) { k->on = 1; k->logic = psx_mod_read_half(cam + 8u);
             for (int i = 0; i < tj_players(); ++i) {
@@ -3696,6 +3987,14 @@ static uint32_t shell_poly(uint32_t prim, uint32_t entry, const PSXModNativePoly
     return flush_words(prim, entry);
 }
 
+static void room_cuts(PSXModNativeRoom* o, int ncuts) {
+    o->ncuts = ncuts;
+    for (int i = 0; i < ncuts; ++i) {
+        memcpy(o->cuts[i], s_cut[i].pl, 5 * sizeof o->cuts[i][0]);
+        memcpy(o->cuts[i][5], s_cut_end[i], sizeof o->cuts[i][5]);
+    }
+}
+
 static int64_t s_shell_r[9];
 static void shell_begin(struct CPUState* cpu, uint32_t model) {
     s_ncuts = 0;
@@ -3813,8 +4112,15 @@ static void portal_model(uint32_t model, const float* m, const Cone* cone, const
     if (nv > MAX_VERTS) nv = MAX_VERTS;
     int dx;
     const int dz = model_shift(model, nv, &dx);
+    const KeptRoom* kept = kept_room(model, vs, nv, dx, dz, 1);
     float ylo = 1e9f, yhi = -1e9f;
     for (int32_t i = 0; i < nv; ++i) {
+        if (kept && !kept->loose) { /* only the model's height is wanted */
+            const float y = (float)(int16_t)psx_mod_read_half(vs + 10u + 8u * (uint32_t)i);
+            if (y < ylo) ylo = y;
+            if (y > yhi) yhi = y;
+            continue;
+        }
         const uint32_t e = vs + 8u + 8u * (uint32_t)i;
         int64_t ix = (int16_t)psx_mod_read_half(e), iy = (int16_t)psx_mod_read_half(e + 2u),
                 iz = (int16_t)psx_mod_read_half(e + 4u);
@@ -3828,18 +4134,58 @@ static void portal_model(uint32_t model, const float* m, const Cone* cone, const
         if (y > yhi) yhi = y;
     }
     const float layer = PORTAL_Z + back + (shell ? 600.0f : yhi - ylo <= 6.0f ? 5000.0f : 0.0f);
+    if (kept && (kept->id || kept->fine) && s_nwords + 2 < (int)(sizeof s_words / sizeof s_words[0])) {
+        int out = 0;                                /* its box wholly outside one plane: not to be seen */
+        for (int i = 0; i < cone->n && !out; ++i) {
+            out = 1;
+            for (int c = 0; c < 8 && out; ++c) {
+                const float x = c & 1 ? kept->hi[0] : kept->lo[0], y = c & 2 ? kept->hi[1] : kept->lo[1], z = c & 4 ? kept->hi[2] : kept->lo[2];
+                const PV v = {m[0] * x + m[1] * y + m[2] * z + m[9], m[3] * x + m[4] * y + m[5] * z + m[10],
+                              m[6] * x + m[7] * y + m[8] * z + m[11], 0, 0, {0, 0, 0}};
+                if (pl_dist(cone->pl[i], &v) > 0) out = 0;
+            }
+        }
+        if (!out) {
+            PSXModNativeRoom o;
+            memset(&o, 0, offsetof(PSXModNativeRoom, cone));
+            for (int a = 0; a < 3; ++a) {
+                memcpy(o.m[a], m + 3 * a, 3 * sizeof(float));
+                o.m[a][3] = m[9 + a];
+            }
+            o.ofx = cam->ofx; o.ofy = cam->ofy; o.h = cam->h; o.xs = cam->xs;
+            o.bias = layer;
+            o.behind = 1;
+            /* furniture stands flush against walls and walls end in the floor: in the same
+             * plane rounding would choose, in stripes, so the furniture wins, then the wall */
+            o.nearer = shell ? 0.001f : 0.002f;
+            o.slice = shell == 2; o.slice_z = deep; o.slice_d = 90.0f;
+            o.ncone = cone->n;
+            memcpy(o.cone, cone->pl, sizeof o.cone[0] * (size_t)cone->n);
+            o.ncuts = shell ? ncuts : 0;
+            for (int i = 0; i < o.ncuts; ++i) {
+                memcpy(o.cuts[i], cuts[i].pl, 5 * sizeof o.cuts[i][0]);
+                o.cuts[i][5][0] = o.cuts[i][5][1] = o.cuts[i][5][2] = 0; o.cuts[i][5][3] = 1e30f;
+            }
+            const uint32_t w = kept->id ? psx_mod_native_room(kept->id, &o) : 0, wf = kept->fine ? fine_word(kept->fine, &o, dx, dz) : 0;
+            if (w) s_words[s_nwords++] = w;
+            if (wf) s_words[s_nwords++] = wf;
+            const uint32_t wp = kept->part ? fine_word(kept->part, &o, dx, dz) : 0;
+            if (wp) s_words[s_nwords++] = wp;
+        }
+    }
     const uint32_t colors = model + 8u + psx_mod_read_word(model + 28u);
     int lay_base[4];
     s_last_layers = NULL;
     const uint8_t* lay = layered_faces(model, vs, nv, lay_base);
     const uint16_t (*uvfix)[5] = s_last_layers && lay ? (const uint16_t(*)[5])s_last_layers->uv : NULL;
-    for (int sec = 0; sec < 4; ++sec) {
+    for (int sec = 0; sec < (kept && !kept->loose ? 0 : 4); ++sec) {
         const int quad = sec & 1, shaded = sec >> 1, nvx = quad ? 4 : 3;
         const uint32_t s = model + psx_mod_read_word(model + 12u + 4u * (uint32_t)sec);
         const int32_t n = (int16_t)psx_mod_read_half(s + 4u);
         for (int32_t f = 0; f < n; ++f) {
             const uint32_t e = s + 8u + (quad ? 20u : 16u) * (uint32_t)f;
-            if (preview_hidden(nv, model, sec, f)) continue;
+            const int stays = kept ? fine_keeps(kept->fine, sec, f) : 1;
+            if (!stays || preview_hidden(nv, model, sec, f)) continue;
             int vi[4], ok = 1;
             for (int k = 0; k < nvx; ++k) {
                 vi[k] = psx_mod_read_half(e + 2u * (uint32_t)k) >> 3;
@@ -3883,7 +4229,7 @@ static void portal_model(uint32_t model, const float* m, const Cone* cone, const
             p.clut = (uint16_t)(w8c >> 16);
             p.tpage = (uint16_t)(w12 >> 16);
             /* as in the room itself: the ordering table only for faces laid on others */
-            p.flags = (!lay || lay[lay_base[sec] + f] ? PSX_MOD_NATIVE_ORDERED : PSX_MOD_NATIVE_EXACT) | PSX_MOD_NATIVE_BEHIND;
+            p.flags = (stays != 2 && (!lay || lay[lay_base[sec] + f]) ? PSX_MOD_NATIVE_ORDERED : PSX_MOD_NATIVE_EXACT) | PSX_MOD_NATIVE_BEHIND;
             p.zorder = layer + zz;
             p.zbias = p.flags & PSX_MOD_NATIVE_EXACT ? 0.0f : layer;   /* true depth: nothing to lean on */
             PV part[9][4];
@@ -3936,13 +4282,15 @@ static void portal_matrix(const Portal* p, const Cam* cam, float c, float s, flo
     const float cc = c * p->c - s * p->s, ss = s * p->c + c * p->s;     /* both turns */
     const float o[9] = {cc, 0, ss, 0, 1, 0, -ss, 0, cc};
     const float at[3] = {x * p->c + z * p->s + p->t[0], y + p->t[1], -x * p->s + z * p->c + p->t[2]};
-    const float t[3] = {(float)cam->tx, (float)cam->ty, (float)cam->tz};
+    float t[3] = {(float)cam->tx, (float)cam->ty, (float)cam->tz}, r[9];
+    for (int i = 0; i < 9; ++i) r[i] = (float)cam->r[i] / 4096.0f;
+    if (s_topping) { memcpy(r, s_top_r, sizeof r); memcpy(t, s_top_t, sizeof t); }      /* (finer steps than the game's) */
     for (int i = 0; i < 3; ++i) {
         m[9 + i] = t[i];
         for (int j = 0; j < 3; ++j) {
             m[3 * i + j] = 0;
-            for (int k = 0; k < 3; ++k) m[3 * i + j] += (float)cam->r[3 * i + k] / 4096.0f * o[3 * k + j];
-            m[9 + i] += (float)cam->r[3 * i + j] / 4096.0f * at[j];
+            for (int k = 0; k < 3; ++k) m[3 * i + j] += r[3 * i + k] * o[3 * k + j];
+            m[9 + i] += r[3 * i + j] * at[j];
         }
     }
 }
@@ -3972,6 +4320,28 @@ static uint32_t cooker_door(uint32_t model) {
     return s_door;
 }
 
+/* test (TJ_PREVIEW_LOG): what is drawn as it stands now in the room beyond a doorway, when that changes */
+static void preview_seen(int room, uint32_t o, uint32_t model, uint32_t how) {
+    static int on = -1;
+    static struct { uint32_t o, model, how; } was[32][96], now[96];
+    static int nwas[32], n;
+    if (on < 0) on = getenv("TJ_PREVIEW_LOG") != NULL;
+    if (!on) return;
+    if (o) { if (n < 96) { now[n].o = o; now[n].model = model; now[n++].how = how; } return; }
+    const int r = room & 31;
+    for (int way = 0; way < 2; ++way)
+        for (int i = 0; i < (way ? nwas[r] : n); ++i) {
+            int same = 0;
+            for (int k = 0; k < (way ? n : nwas[r]); ++k) same |= !memcmp(way ? &now[k] : &was[r][k], way ? &was[r][i] : &now[i], sizeof now[0]);
+            const uint32_t *e = way ? &was[r][i].o : &now[i].o;
+            if (!same) printf("PREVIEW room %d %s kind %u state %u model %08X\n", room, way ? "gone" : "live", psx_mod_read_byte(e[0] + 237u), e[2], e[1]);
+        }
+    memcpy(was[r], now, sizeof now);
+    nwas[r] = n;
+    n = 0;
+    fflush(stdout);
+}
+
 #define FLOOR_SINK 3.0f    /* the floor seen through a doorway lies this far under the things on it */
 #define FLOOR_TUCK 12.0f   /* world units the floor goes on under the walls */
 static void portal_floor(const Portal* p, const Cone* cone, const Cam* cam, float back) {
@@ -3982,6 +4352,23 @@ static void portal_floor(const Portal* p, const Cone* cone, const Cam* cam, floa
         if (psx_mod_read_byte(t) == (uint8_t)p->kind) { cells = psx_mod_read_word(t + 4u); break; }
     float m[12];
     portal_matrix(p, cam, 1, 0, 0, 0, 0, m);
+    int own_tiles = s_npieces != 0;
+    for (int i = 0; i < s_ntiles; ++i) own_tiles |= s_tiles[i].room == p->kind;
+    FineModel* const fine = own_tiles ? NULL : fine_floor(p->kind, g.w, g.d);
+    if (fine && s_nwords < (int)(sizeof s_words / sizeof s_words[0])) {
+        PSXModNativeRoom o;
+        memset(&o, 0, offsetof(PSXModNativeRoom, cone));
+        for (int a = 0; a < 3; ++a) {
+            memcpy(o.m[a], m + 3 * a, 3 * sizeof(float));
+            o.m[a][3] = m[9 + a] + m[3 * a + 1] * FLOOR_SINK;
+        }
+        o.ofx = cam->ofx; o.ofy = cam->ofy; o.h = cam->h; o.xs = cam->xs;
+        o.behind = 1;
+        o.ncone = cone->n;
+        memcpy(o.cone, cone->pl, sizeof o.cone[0] * (size_t)cone->n);
+        const uint32_t w = fine_word(fine, &o, 0, 0);
+        if (w) { s_words[s_nwords++] = w; return; }
+    }
     PSXModNativePoly poly;
     memset(&poly, 0, sizeof poly);
     poly.code = 0x28;
@@ -4055,9 +4442,67 @@ static int portal_in(const Portal* p, const Cone* cone, const Cam* cam) {
     return n >= 3;
 }
 
+/* All of the level's rooms and furniture, as they are drawn in their room and as they
+ * are seen through a doorway, put on the card before anybody sees them: some 20 ms of
+ * it each time. 1: nothing is left (tomjerry_ready.c) */
+static void prepare_model(uint32_t model) {
+    const uint32_t vs = model + psx_mod_read_word(model + 4u);
+    int nv = (int16_t)psx_mod_read_half(vs + 4u), dx;
+    if (nv <= 0) return;
+    if (nv > MAX_VERTS) nv = MAX_VERTS;
+    const int dz = model_shift(model, nv, &dx);
+    for (int back = 0; back < 2; ++back) {
+        const KeptRoom* k = kept_room(model, vs, nv, dx, dz, back);
+        if (k && k->id) psx_mod_native_room_prepare(k->id);
+        const uint32_t fine = k && k->fine ? fine_id(k->fine) : 0;
+        if (fine) psx_mod_native_room_prepare(fine);
+        for (int f = 0; k && k->part && f < 64; ++f) {
+            FineModel* const p = fine_part(k->fine, f);
+            const uint32_t id = p ? fine_id(p) : 0;
+            if (!p) break;
+            if (id) psx_mod_native_room_prepare(id);
+        }
+    }
+}
+static double ms_now(void) {
+    struct timespec t;
+    timespec_get(&t, TIME_UTC);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+int tj_rooms_prepare(int restart, int* done, int* all) {
+    static int s_room, s_k, s_n;
+    static int s_slow;               /* test (TJ_READY_SLOW): a PC that takes so many ms for each */
+    if (restart) {
+        const char* v = getenv("TJ_READY_SLOW");
+        s_slow = v ? atoi(v) : 0;
+        s_new_log = getenv("TJ_READY_LOG") != NULL;
+        s_room = s_k = s_n = 0;
+        return 0;
+    }
+    const int rooms = s_on && psx_mod_native_supported() ? level_room_count() : 0;
+    int total = 0;
+    for (int i = 0; i < rooms; ++i) total += 1 + psx_mod_read_byte(level_room(i) + 4u);
+    const double from = ms_now();
+    while (s_room < rooms && ms_now() - from < 20.0) {
+        const uint32_t sect = level_room(s_room);
+        if (s_k == 0) (void)portals_of(sect);
+        else {
+            const uint32_t model = slot_model(psx_mod_read_half(sect + 8u + 12u * (uint32_t)(s_k - 1)));
+            const uint32_t door = model ? cooker_door(model) : 0;
+            if (model) prepare_model(model);
+            if (door) prepare_model(door);
+        }
+        for (const double t = ms_now(); s_slow > 0 && ms_now() - t < s_slow;) {}
+        ++s_n;
+        if (++s_k > psx_mod_read_byte(sect + 4u)) { s_k = 0; ++s_room; }
+    }
+    *done = s_n; *all = total;
+    return s_room >= rooms;
+}
+
 static void draw_behind(struct CPUState* cpu, const Portal* p, const Cone* cone, const Cam* cam, int depth) {
     static const float none[3] = {0, 0, 0};
-    const float back = 4000.0f * (float)depth;
+    const float back = s_topping ? 0.0f : 4000.0f * (float)depth;
     Cone cuts[MAX_PORTALS];
     int ncuts = 0;
     float m[12];
@@ -4085,7 +4530,7 @@ static void draw_behind(struct CPUState* cpu, const Portal* p, const Cone* cone,
     float mx = 0, mz = 0;
     for (int k = 0; k < 4; ++k) { mx += 0.25f * (p->q[k][0] - p->t[0]); mz += 0.25f * (p->q[k][2] - p->t[2]); }
     const float dz_next = mx * p->s + mz * p->c;
-    if (shell && grid_at(p->dest, &pg) && dz_next > 60.0f - (float)pg.hd) {
+    if (shell && !s_topping && grid_at(p->dest, &pg) && dz_next > 60.0f - (float)pg.hd) {
         portal_matrix(p, cam, -1, 0, 0, 0, 0, m);
         portal_model(shell, m, cone, cam, 2, back + 300.0f, NULL, 0, (float)pg.hd - 45.0f);
     }
@@ -4102,32 +4547,38 @@ static void draw_behind(struct CPUState* cpu, const Portal* p, const Cone* cone,
              * not one held in a hand (0x8003F69C) or not drawn */
             const uint32_t kind_fn = how > 12u ? 0 : psx_mod_read_word(OBJ_TYPES + 4u * how);
             if (fn == 0x8003F5D4u && kind_fn != 0x8003F618u && kind_fn != 0x8003F660u) continue;
+            /* what lies about and what somebody has placed is found out on going in: seen from
+             * here it gave away the traps, and what there is to pick up */
+            if (model != shell && (tj_trap_part(o) || (is_loose(o) && (!s_topping || how == 5u)))) continue;      /* (5: put down) */
             const float a = (float)(int16_t)psx_mod_read_half(o + 26u) * 3.14159265f / 2048.0f;
             portal_matrix(p, cam, cosf(a), sinf(a), (float)(int16_t)psx_mod_read_half(o), (float)(int16_t)psx_mod_read_half(o + 2u),
                           (float)(int16_t)psx_mod_read_half(o + 4u), m);
             portal_model(model, m, cone, cam, model == shell, back, cuts, ncuts, 0);
+            preview_seen(p->kind, o, model, how);
             ++drawn;
         }
     }
+    preview_seen(p->kind, 0, 0, 0);
     /* nobody there -- or the room is being set up or let go as one goes
-     * through a door (its list still empty): the level's own furniture */
-    if (!drawn) {
-        const int n = psx_mod_read_byte(p->dest + 4u);
-        for (int k = 0; k < n; ++k) {
-            const uint32_t o = p->dest + 8u + 12u * (uint32_t)k, model = slot_model(psx_mod_read_half(o));
-            if (!model) continue;
-            const float a = (float)(int16_t)psx_mod_read_half(o + 8u) * 3.14159265f / 180.0f;
-            portal_matrix(p, cam, cosf(a), sinf(a), (float)(int16_t)psx_mod_read_half(o + 2u), (float)(int16_t)psx_mod_read_half(o + 4u),
-                          (float)(int16_t)psx_mod_read_half(o + 6u), m);
-            portal_model(model, m, cone, cam, k == 0, back, cuts, ncuts, 0);
-            const uint32_t door = cooker_door(model);
-            if (door) {                             /* the game adds it when the room comes alive */
-                const float c = cosf(a), sn = sinf(a), ox = 295.0f, oz = -65.0f;
-                portal_matrix(p, cam, c, sn, (float)(int16_t)psx_mod_read_half(o + 2u) + ox * c + oz * sn,
-                              (float)(int16_t)psx_mod_read_half(o + 4u) - 23.0f,
-                              (float)(int16_t)psx_mod_read_half(o + 6u) - ox * sn + oz * c, m);
-                portal_model(door, m, cone, cam, 0, back, cuts, ncuts, 0);
-            }
+     * through a door (its list still empty): the level's own furniture. What is
+     * also a trap (the kitchen's units, the fridge, the radio, ..) always comes from
+     * here, still: that one has set it (it blinks), or sprung it, does not show */
+    const int n = psx_mod_read_byte(p->dest + 4u);
+    for (int k = 0; k < n; ++k) {
+        const uint32_t o = p->dest + 8u + 12u * (uint32_t)k, model = slot_model(psx_mod_read_half(o));
+        const int trap = k ? tj_trap_slot(psx_mod_read_half(o)) : 0;
+        if (!model || (drawn && !trap)) continue;
+        const float a = (float)(int16_t)psx_mod_read_half(o + 8u) * 3.14159265f / 180.0f;
+        portal_matrix(p, cam, cosf(a), sinf(a), (float)(int16_t)psx_mod_read_half(o + 2u), (float)(int16_t)psx_mod_read_half(o + 4u),
+                      (float)(int16_t)psx_mod_read_half(o + 6u), m);
+        portal_model(model, m, cone, cam, k == 0, back, cuts, ncuts, 0);
+        const uint32_t door = cooker_door(model);
+        if (door) {                             /* the game adds it when the room comes alive */
+            const float c = cosf(a), sn = sinf(a), ox = 295.0f, oz = -65.0f;
+            portal_matrix(p, cam, c, sn, (float)(int16_t)psx_mod_read_half(o + 2u) + ox * c + oz * sn,
+                          (float)(int16_t)psx_mod_read_half(o + 4u) - 23.0f,
+                          (float)(int16_t)psx_mod_read_half(o + 6u) - ox * sn + oz * c, m);
+            portal_model(door, m, cone, cam, 0, back, cuts, ncuts, 0);
         }
     }
     portal_matrix(p, cam, 1, 0, 0, 0, 0, m);
@@ -4427,6 +4878,8 @@ static uint32_t draw_portals(struct CPUState* cpu, uint32_t prim, uint32_t entry
     return flush_words(prim, entry);
 }
 
+#include "tomjerry_top.h"
+
 static int floor_filter(struct CPUState* cpu, uint32_t address) {
     if (s_on) view_columns();
     (void)address;
@@ -4438,6 +4891,7 @@ static int floor_filter(struct CPUState* cpu, uint32_t address) {
     const uint32_t grid = psx_mod_read_word(room);
     const int w = psx_mod_read_half(grid), d = psx_mod_read_half(grid + 2u);
     if ((w + 1) * (d + 1) > MAX_GRID) return 0;
+    if (s_unshown) return 1;
     const uint32_t tiles = psx_mod_read_word(view + 312u + 4u * psx_mod_read_word(FRAME_BUF));
     /* every column: the game's window round the camera (even widened) left
      * the floor short of a side wall at the edge of a wide picture, the sky
@@ -4477,7 +4931,28 @@ static int floor_filter(struct CPUState* cpu, uint32_t address) {
     const uint32_t ot = psx_mod_read_word(FLOOR_OT);
     uint32_t prim = psx_mod_read_word(PRIM_PTR);
     PSXModNativePoly p;
-    for (int row = d; row >= 1; --row)
+    int own_tiles = s_npieces != 0;
+    for (int i = 0; i < s_ntiles; ++i) own_tiles |= s_tiles[i].room == kind;
+    FineModel* const fine = own_tiles ? NULL : fine_floor(kind, w, d);
+    if (getenv("TJ_ROOMS_LOG")) {
+        static int said;
+        if (said++ == 400)
+            for (int row = 0; row <= d; ++row)
+                for (int col = 0; col <= w; ++col) {
+                    const uint32_t e = verts + 8u * (uint32_t)(row * (w + 1) + col);
+                    printf("TJ FLOOR %d %d %d %d %d %06X\n", row, col, (int16_t)psx_mod_read_half(e), (int16_t)psx_mod_read_half(e + 2u), (int16_t)psx_mod_read_half(e + 4u),
+                           row && col < w ? psx_mod_read_word(tiles + 24u * (uint32_t)(w * row + col) + 4u) & 0xFFFFFFu : 0);
+                }
+        fflush(stdout);
+    }
+    const uint32_t fine_floor_id = fine && prim_room(prim) ? fine_id(fine) : 0;
+    if (fine_floor_id) {
+        PSXModNativeRoom o;
+        room_camera(&o, r, tx, ty, tz, ofx, ofy, h, xs);
+        o.bias = 60000.0f;             /* behind the rugs, and those behind all the rest */
+        prim = link_word(prim, ot + 8u, fine_word(fine, &o, 0, 0));
+    }
+    for (int row = fine_floor_id ? 0 : d; row >= 1; --row)
         for (int k = 0; k < cnt; ++k) {
             const int col = lo + k;
             const uint32_t word = tile_word(kind, col, row - 1, psx_mod_read_word(tiles + 24u * (uint32_t)(w * row + col) + 4u));
@@ -4527,8 +5002,9 @@ static int floor_filter(struct CPUState* cpu, uint32_t address) {
     for (int k = 0; k < cnt; ++k) {
         const int col = lo + k;
         if (col < 0 || col >= (int16_t)psx_mod_read_half(grid) || (int16_t)psx_mod_read_half(grid + 2u) <= 0) continue;
-        if (psx_mod_read_half(cells + 8u * (uint32_t)col) != 1) continue;
-        const uint32_t word = tile_word(kind, col, -1, psx_mod_read_word(tiles + 24u * (uint32_t)(w * d + col) + 4u));
+        if ((psx_mod_read_half(cells + 8u * (uint32_t)col) & 0x7Fu) != 1) continue;     /* (a door, whatever mark something left on it) */
+        uint32_t word = tile_word(kind, col, -1, psx_mod_read_word(tiles + 24u * (uint32_t)(w * d + col) + 4u));
+        if (fine_floor_id && kind == 7) word = 0x3C9C48u;      /* the new lawn's green, not the bright one */
         Vtx ext[2];
         for (int e = 0; e < 2; ++e) {
             const uint32_t v0 = verts + 8u * (uint32_t)(col + e), v1 = verts + 8u * (uint32_t)((w + 1) + col + e);
@@ -4547,6 +5023,22 @@ static int floor_filter(struct CPUState* cpu, uint32_t address) {
         prim = link_poly(prim, ot + 4u, &p);
     }
 #undef G
+    /* The original has a strip of board along the front edge that stops at the doors: that is how
+     * one knows of them, the front wall is never seen. In high detail a board of the same kind,
+     * a little into the room, as in many views the edge itself lies under the picture's end. */
+    for (int col = 0, gw = (int16_t)psx_mod_read_half(grid); fine_floor_id && col < gw;) {
+        int n = 0;
+        while (col + n < gw && (psx_mod_read_half(cells + 8u * (uint32_t)(col + n)) & 0x7Fu) != 1) ++n;
+        FineModel* const board = n ? fine_band(n) : NULL;
+        if (board && prim_room(prim)) {
+            const uint32_t v0 = verts + 8u * (uint32_t)col, v1 = v0 + 8u * (uint32_t)n;
+            PSXModNativeRoom o;
+            room_camera(&o, r, tx, ty, tz, ofx, ofy, h, xs);
+            o.bias = 30000.0f;             /* as the rugs */
+            prim = link_word(prim, ot + 4u, fine_word(board, &o, ((int16_t)psx_mod_read_half(v0) + (int16_t)psx_mod_read_half(v1)) / 2, (int16_t)psx_mod_read_half(v0 + 4u)));
+        }
+        col += n ? n : 1;
+    }
     {
         const Cam cam = {r, tx, ty, tz, ofx, ofy, h, xs};
         prim = draw_portals(cpu, prim, ot + 4u, (int)(cpu->gpr[4] & 0xFFFFu), kind, &cam);
@@ -4605,6 +5097,185 @@ static void comp_matrix(struct CPUState* cpu, uint32_t a, uint32_t b, uint32_t o
                            gte_read_data(cpu, (uint8_t)(25 + r)) + psx_mod_read_word(a + 20u + 4u * r));
 }
 
+/* ---- a whole character in place of the game's reduced one (personal use) ---- */
+#include "tomjerry_cast_hd.h"
+#include <emmintrin.h>
+#define HD_SPRING_WIDE 0.9f       /* tomjerry_outfit_build.h's */
+#define HD_SPRING_TALL 0.62f
+static const int8_t k_hd_parent[2][HD_BONES] = {
+    {-1, 0, 1, 2, 3, 3, 5, 6, 7, 8, 9, 8, 3, 12, 13, 14, 15, 16, 15, 4, 4, 0, 21, 22, 23, 0, 25, 26, 27, 0, 29, 30, 31},
+    {-1, 0, 1, 2, 3, 3, 5, 6, 7, 8, 9, 8, 3, 12, 13, 14, 15, 16, 15, 0, 19, 20, 21, 0, 23, 24, 25, 0, 27, 28, 29}};
+static const int16_t k_hd_own[2][HD_BONES][3] = {     /* Jerry's joints, Tom's */
+    {{0,-20,0},{0,-29,0},{0,-37,0},{0,-46,0},{0,-56,-1},{-3,-53,0},{-8,-53,0},{-19,-52,0},{-29,-51,0},{-34,-51,0},{-38,-50,0},{-32,-49,-2},
+     {4,-53,0},{9,-53,0},{19,-52,0},{29,-51,0},{34,-50,0},{38,-50,0},{33,-49,-2},{10,-74,11},{-10,-75,11},{-7,-20,0},{-7,-13,0},{-6,-5,0},{-6,-1,-5},
+     {7,-20,0},{7,-13,0},{6,-5,0},{6,-1,-5},{0,-21,7},{0,-18,13},{0,-17,21},{0,-17,30}},
+    {{0,-58,0},{0,-79,1},{0,-104,0},{0,-130,1},{0,-159,1},{-8,-152,4},{-20,-151,4},{-56,-151,5},{-86,-153,5},{-99,-154,5},{-109,-155,5},{-98,-152,-7},
+     {9,-151,4},{20,-151,5},{56,-151,6},{86,-153,6},{100,-154,5},{110,-154,5},{98,-152,-7},{-15,-55,-1},{-15,-35,-3},{-14,-10,5},{-18,-6,-18},
+     {14,-54,-1},{15,-35,-3},{14,-9,5},{18,-6,-18},{0,-59,21},{0,-53,39},{0,-52,56},{0,-51,73}}};
+/* bone: each of the game's bones in this pose (3 x 3, then where it is); cam: the
+ * object's matrix to the view. hand: his own hand's place in the view (out). */
+static const float* s_hd_top;        /* for the picture from above: that matrix instead of cam, and its word there */
+static uint32_t hd_draw(uint32_t prim, uint32_t ot, const HdBody* w, const HdTexel* tx, float bone[HD_BONES][12], uint32_t cam,
+                        float ofx, float ofy, float hh, float xs, float tint) {
+    float cm[9], ct[3], at[HD_BONES][3], m[HD_BONES][12];
+    const int8_t* parent = k_hd_parent[w->tom];
+    const int16_t (*own_at)[3] = k_hd_own[w->tom];
+    for (int k = 0; k < 9; ++k) cm[k] = (float)(int16_t)psx_mod_read_half(cam + 2u * (uint32_t)k) / 4096.0f;
+    for (int k = 0; k < 3; ++k) ct[k] = (float)(int32_t)psx_mod_read_word(cam + 20u + 4u * (uint32_t)k);
+    if (s_hd_top) { memcpy(cm, s_hd_top, sizeof cm); memcpy(ct, s_hd_top + 9, sizeof ct); }
+    if (tx->spring) {                                     /* his head on the last fold, as cb_spring sits the others' */
+        const float neck = w->neck, by[3] = {HD_SPRING_WIDE, HD_SPRING_TALL, HD_SPRING_WIDE};
+        for (int r = 0; r < 3; ++r) {
+            m[4][9 + r] = ct[r];
+            for (int k = 0; k < 3; ++k) m[4][9 + r] += cm[3 * r + k] * bone[6][9 + k];
+            for (int c = 0; c < 3; ++c) {
+                float g = 0.0f;
+                for (int k = 0; k < 3; ++k) g += cm[3 * r + k] * bone[6][3 * k + c];
+                m[4][3 * r + c] = g * by[c];
+                if (c == 1) m[4][9 + r] += g * (-5.0f - neck * by[1]);
+            }
+        }
+    }
+    for (int b = 0; b < w->bones && !tx->spring; ++b) {
+        const int p = parent[b];
+        const float* t = bone[b] + 9;
+        for (int r = 0; r < 3; ++r) {
+            if (p < 0) { at[b][r] = t[r] + w->joint[b][r] - own_at[b][r]; continue; }
+            const float* q = bone[p];
+            float own = 0.0f;                             /* his bone's length and, with it, Tom's stretch in this pose */
+            for (int c = 0; c < 3; ++c) {
+                float tom = (float)(own_at[b][c] - own_at[p][c]);
+                if (tx->burnt && b == 4) tom -= c == 1 ? 11.0f : c == 2 ? 17.0f : 0.0f;   /* TOMVP.M3D's head hangs from a point higher and further forward */
+                own += q[3 * r + c] * (w->joint[b][c] - w->joint[p][c] - tom);
+            }
+            at[b][r] = at[p][r] + own + t[r] - q[9 + r];
+        }
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                m[b][3 * r + c] = 0.0f;
+                for (int k = 0; k < 3; ++k) m[b][3 * r + c] += cm[3 * r + k] * bone[b][3 * k + c];
+            }
+        }
+        for (int r = 0; r < 3; ++r) {
+            m[b][9 + r] = ct[r];
+            for (int k = 0; k < 3; ++k) m[b][9 + r] += cm[3 * r + k] * at[b][k] - m[b][3 * r + k] * w->joint[b][k];
+        }
+    }
+    /* what he holds goes with his hand */
+    if (!tx->spring && !s_hd_top) {
+        const uint32_t dst = psx_mod_read_word(ACTOR_ATTACH) + 20u;
+        for (int r = 0; r < 3; ++r) {
+            float v = ct[r];
+            for (int k = 0; k < 3; ++k) v += cm[3 * r + k] * at[9][k];
+            psx_mod_write_word(dst + 4u * (uint32_t)r, (uint32_t)(int32_t)lrintf(v));
+        }
+    }
+    if (!w->nf || (s_unshown && !s_hd_top)) return prim;
+    /* Thousands of points and triangles for each view that sees him, so four at a
+     * time and in one piece (psx_mod_native_mesh_*), never polygon by polygon. */
+    static _Alignas(16) float q[HD_POINTS + 4][4], u[HD_POINTS + 4][4];     /* in the view: place, normal */
+    static float light[2][HD_POINTS + 4];                                   /* eyes and the rest, fur */
+    static uint32_t seen, used;
+    /* many players and windows: without the patterns, the ring of polygons is not endless */
+    static uint32_t last;
+    if (seen != (psx_mod_read_word(FRAME_BUF) & 1u) || prim < last) { seen = psx_mod_read_word(FRAME_BUF) & 1u; used = 0; }      /* another picture */
+    last = prim;
+    const int low = used > 60000u, nv = w->nv, all = low ? nv : nv + w->nm;
+    __m128 col[HD_BONES][4];
+    for (int b = 0; b < w->bones; ++b) {
+        if (tx->spring && b != 4) continue;
+        for (int k = 0; k < 3; ++k) col[b][k] = _mm_setr_ps(m[b][k], m[b][3 + k], m[b][6 + k], 0.0f);
+        col[b][3] = _mm_setr_ps(m[b][9], m[b][10], m[b][11], 0.0f);
+    }
+    for (int i = 0; i < nv; ++i) {
+        const HdPoint* v = &w->v[i];
+        if (tx->spring && (v->b0 != 4 || v->w < 1.0f)) { _mm_store_ps(q[i], _mm_setr_ps(0, 0, -1e6f, 0)); _mm_store_ps(u[i], _mm_setzero_ps()); continue; }
+#define TURN(c, p) _mm_add_ps(_mm_add_ps(_mm_mul_ps((c)[0], _mm_set1_ps((p)[0])), _mm_mul_ps((c)[1], _mm_set1_ps((p)[1]))), _mm_mul_ps((c)[2], _mm_set1_ps((p)[2])))
+        const __m128* a = col[v->b0];
+        __m128 at_ = _mm_add_ps(TURN(a, v->p), a[3]), up = TURN(a, v->n);
+        if (v->w < 1.0f) {
+            const __m128 g = _mm_set1_ps(v->w), h = _mm_set1_ps(1.0f - v->w);
+            a = col[v->b1];
+            at_ = _mm_add_ps(_mm_mul_ps(at_, g), _mm_mul_ps(_mm_add_ps(TURN(a, v->p), a[3]), h));
+            up = _mm_add_ps(_mm_mul_ps(up, g), _mm_mul_ps(TURN(a, v->n), h));
+        }
+#undef TURN
+        _mm_store_ps(q[i], at_);
+        _mm_store_ps(u[i], up);
+    }
+    const __m128 half = _mm_set1_ps(0.5f);
+    for (int i = nv; i < all; ++i) {
+        const int a = w->mid[i - nv][0], b = w->mid[i - nv][1];
+        _mm_store_ps(q[i], _mm_mul_ps(_mm_add_ps(_mm_load_ps(q[a]), _mm_load_ps(q[b])), half));
+        _mm_store_ps(u[i], _mm_mul_ps(_mm_add_ps(_mm_load_ps(u[a]), _mm_load_ps(u[b])), half));
+    }
+    for (int i = all; i & 3; ++i) { _mm_store_ps(q[i], _mm_load_ps(q[all - 1])); _mm_store_ps(u[i], _mm_load_ps(u[all - 1])); }
+    __m128 most = _mm_setzero_ps();
+    const float full = tint * 128.0f / 255.0f;
+    for (int i = 0; i < all; i += 4) {                    /* on the screen, and how much light */
+        __m128 x = _mm_load_ps(q[i]), y = _mm_load_ps(q[i + 1]), z = _mm_load_ps(q[i + 2]), o = _mm_load_ps(q[i + 3]);
+        _MM_TRANSPOSE4_PS(x, y, z, o);
+        most = _mm_max_ps(most, z);
+        const __m128 k = _mm_div_ps(_mm_set1_ps(hh), z);
+        x = _mm_add_ps(_mm_set1_ps(ofx), _mm_mul_ps(_mm_mul_ps(x, k), _mm_set1_ps(xs)));
+        y = _mm_add_ps(_mm_set1_ps(ofy), _mm_mul_ps(y, k));
+        _MM_TRANSPOSE4_PS(x, y, z, o);
+        _mm_store_ps(q[i], x); _mm_store_ps(q[i + 1], y); _mm_store_ps(q[i + 2], z); _mm_store_ps(q[i + 3], o);
+        __m128 a = _mm_load_ps(u[i]), b = _mm_load_ps(u[i + 1]), c = _mm_load_ps(u[i + 2]), e = _mm_load_ps(u[i + 3]);
+        _MM_TRANSPOSE4_PS(a, b, c, e);
+        const __m128 l = _mm_sqrt_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(a, a), _mm_mul_ps(b, b)), _mm_mul_ps(c, c)));
+        __m128 d = _mm_sub_ps(_mm_mul_ps(a, _mm_set1_ps(0.45f)), _mm_add_ps(_mm_mul_ps(b, _mm_set1_ps(0.60f)), _mm_mul_ps(c, _mm_set1_ps(0.66f))));
+        d = _mm_max_ps(_mm_div_ps(d, _mm_max_ps(l, _mm_set1_ps(1e-12f))), _mm_setzero_ps());
+        _mm_storeu_ps(light[0] + i, _mm_mul_ps(_mm_add_ps(_mm_set1_ps(0.62f), _mm_mul_ps(_mm_set1_ps(0.42f), d)), _mm_set1_ps(full)));
+        _mm_storeu_ps(light[1] + i, _mm_mul_ps(_mm_add_ps(_mm_set1_ps(0.80f), _mm_mul_ps(_mm_set1_ps(1.30f), _mm_mul_ps(d, d))), _mm_set1_ps(full)));
+    }
+    most = _mm_max_ps(most, _mm_movehl_ps(most, most));
+    const int slot = (int)_mm_cvtss_f32(_mm_max_ss(most, _mm_shuffle_ps(most, most, 1))) >> 2;
+    if (!s_hd_top && slot != 2 && (slot < 50 || slot > 767)) return prim;
+    const uint32_t entry = ot + 4u * (uint32_t)slot;
+    if (!s_hd_top && !prim_room(prim)) return prim;
+    const int from = low ? w->nf : 0, to = low ? w->nf + w->nlow : w->nf;
+    PSXModMeshVertex* out = psx_mod_native_mesh_begin((uint32_t)(to - from) + 1u);      /* (one more: written, then taken back) */
+    if (!out) return prim;
+    uint32_t n = 0;
+    const __m128 near_z = _mm_set1_ps(NEAR_Z), round = _mm_set1_ps(0.5f);
+    for (int i = from; i < to; ++i) {
+        const HdTri* f = &w->f[i];
+        const __m128 a = _mm_load_ps(q[f->i[0]]), b = _mm_load_ps(q[f->i[1]]), c = _mm_load_ps(q[f->i[2]]);
+        const __m128 e = _mm_sub_ps(b, a), g = _mm_sub_ps(c, a);
+        const __m128 lo = _mm_min_ps(_mm_min_ps(a, b), c), hi = _mm_max_ps(_mm_max_ps(a, b), c);
+        const __m128 area = _mm_mul_ps(e, _mm_shuffle_ps(g, g, _MM_SHUFFLE(3, 2, 0, 1)));
+        /* the front ones, in the columns this view shows. Half of them are not,
+         * in no order a CPU could guess: all are written, those are counted */
+        const uint32_t keep = (uint32_t)((~_mm_movemask_ps(_mm_cmplt_ps(lo, near_z)) >> 2) & _mm_comilt_ss(area, _mm_shuffle_ps(area, area, 1)) &
+                                         _mm_comige_ss(hi, _mm_set_ss(s_col_lo)) & _mm_comile_ss(lo, _mm_set_ss(s_col_hi)));
+        const uint8_t* own = tx->rgb[i];
+        __m128 rgb = _mm_cvtepi32_ps(_mm_setr_epi32(own[0], own[1], own[2], 0));
+        if (tx->burnt && f->kind != 2) rgb = _mm_add_ps(_mm_set1_ps(14.0f), _mm_mul_ps(rgb, _mm_set1_ps(0.16f)));     /* soot, but for the eyes */
+        const float* s = light[f->kind == 1];
+#define LIT(k) _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(rgb, _mm_set1_ps(s[f->i[k]])), round))
+        const __m128i third = LIT(2), c8 = _mm_packus_epi16(_mm_packs_epi32(LIT(0), LIT(1)), _mm_packs_epi32(third, third));
+#undef LIT
+        PSXModMeshVertex* o = &out[3u * n];
+        _mm_storeu_ps(&o[0].x, a); _mm_storeu_ps(&o[1].x, b); _mm_storeu_ps(&o[2].x, c);
+        o[0].color = (uint32_t)_mm_cvtsi128_si32(c8);
+        o[1].color = (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(c8, 4));
+        o[2].color = (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(c8, 8));
+        n += keep;
+    }
+    /* one packet and one word for the whole of him */
+    if (s_hd_top) { top_add(psx_mod_native_mesh_end_behind(n, tx->tpage, 0.0f)); used += n; return prim; }
+    const uint32_t word = psx_mod_native_mesh_end(n, tx->tpage, s_zbias);
+    used += n;
+    if (word) {
+        psx_mod_write_word(prim + 4u, word);
+        psx_mod_write_word(prim, (psx_mod_read_word(entry) & 0xFFFFFFu) | 1u << 24);
+        psx_mod_write_word(entry, prim);
+        prim += 8u;
+    }
+    return prim;
+}
+
 static int draw_actor_filter(struct CPUState* cpu, uint32_t address) {
     if (s_on) view_columns();
     (void)address;
@@ -4631,8 +5302,14 @@ static int draw_actor_filter(struct CPUState* cpu, uint32_t address) {
     uint32_t before = frames + 4u + (uint32_t)(was < 0 ? now : was) * 24u;
     frames += 4u + (uint32_t)now * 24u;
     const uint32_t cam = psx_mod_read_word(CAMERA_PTR);
+    HdTexel hd_tx;
+    const HdBody* hd = tj_hd_body(model, &hd_tx);
+    float hd_bone[HD_BONES][12], hd_p[4] = {0};
+    int hd_n = 0;
     psx_mod_write_half(ACTOR_COUNT, 10);
     float fx[MAX_VERTS / 2], fy[MAX_VERTS / 2], fz[MAX_VERTS / 2];   /* by table index (offset / 8) */
+    static float ax[MAX_VERTS / 2], ay[MAX_VERTS / 2];               /* (in the view, for the picture from above) */
+    const int above = top_player(cpu->gpr[6]);
     for (int guard = 0; guard < 256; ++guard) {
         int32_t n = (int16_t)psx_mod_read_half(counts);
         if (n == 0) break;
@@ -4643,6 +5320,11 @@ static int draw_actor_filter(struct CPUState* cpu, uint32_t address) {
             b[k] = psx_mod_read_half(frames + 2u * k);
             if (was >= 0) b[k] = (uint16_t)(((int16_t)b[k] + (int16_t)psx_mod_read_half(before + 2u * k)) >> 1);
         }
+        if (hd && hd_n < HD_BONES) {
+            for (int k = 0; k < 9; ++k) hd_bone[hd_n][k] = (float)(int16_t)b[k] / 4096.0f;
+            for (int k = 0; k < 3; ++k) hd_bone[hd_n][9 + k] = (float)(int16_t)b[9 + k];
+            ++hd_n;
+        }
         for (uint32_t k = 0; k < 4u; ++k) psx_mod_write_word(0x1F800000u + 4u * k, b[2u * k] | (uint32_t)b[2u * k + 1u] << 16);
         for (uint32_t k = 0; k < 4u; ++k) psx_mod_write_word(0x1F800010u + 4u * k, (uint32_t)(int16_t)b[8u + k]);
         comp_matrix(cpu, cam + 160u, 0x1F800000u, cam + 304u);
@@ -4650,6 +5332,7 @@ static int draw_actor_filter(struct CPUState* cpu, uint32_t address) {
         psx_mod_write_half(ACTOR_COUNT, left);
         if (left == 0) {
             const uint32_t dst = psx_mod_read_word(ACTOR_ATTACH);
+            hand_drawn(dst);
             for (uint32_t k = 0; k < 32u; k += 4u) psx_mod_write_word(dst + k, psx_mod_read_word(cam + 304u + k));
         }
         for (uint8_t k = 0; k < 8; ++k) gte_write_ctrl(cpu, k, psx_mod_read_word(cam + 304u + 4u * k));
@@ -4664,6 +5347,7 @@ static int draw_actor_filter(struct CPUState* cpu, uint32_t address) {
         const int64_t tx = (int32_t)c[5], ty = (int32_t)c[6], tz = (int32_t)c[7];
         const float ofx = (float)(int32_t)c[24] / 65536.0f, ofy = (float)(int32_t)c[25] / 65536.0f;
         const float hh = (float)(c[26] & 0xFFFFu), xs = psx_mod_gte_x_scale();
+        hd_p[0] = ofx; hd_p[1] = ofy; hd_p[2] = hh; hd_p[3] = xs;
         for (; n > 0; n -= 3) {
             uint32_t off[3];
             for (int k = 0; k < 3; ++k) off[k] = (uint32_t)(int16_t)psx_mod_read_half(idx + 2u * (uint32_t)k);
@@ -4683,6 +5367,7 @@ static int draw_actor_filter(struct CPUState* cpu, uint32_t address) {
                 const float vx = (float)(tx * 4096 + r[0] * x + r[1] * y + r[2] * z) / 4096.0f;
                 const float vy = (float)(ty * 4096 + r[3] * x + r[4] * y + r[5] * z) / 4096.0f;
                 fz[vi] = (float)(tz * 4096 + r[6] * x + r[7] * y + r[8] * z) / 4096.0f;
+                ax[vi] = vx; ay[vi] = vy;
                 if (fz[vi] >= NEAR_Z) {
                     fx[vi] = ofx + vx * hh / fz[vi] * xs;
                     fy[vi] = ofy + vy * hh / fz[vi];
@@ -4690,10 +5375,30 @@ static int draw_actor_filter(struct CPUState* cpu, uint32_t address) {
             }
         }
     }
-    if ((int8_t)psx_mod_read_byte(ACTOR_NOFACE) != 0) return 1;
+    if (above >= 0 && (int8_t)psx_mod_read_byte(ACTOR_NOFACE) == 0) {
+        top_now()->have |= 1 << above;
+        if (!hd || hd_n != hd->bones || hd_tx.spring) top_actor(above, tri, quad, colors, ax, ay, fz);
+        float a[12], b[12], m[12];
+        if (hd && (hd_n == hd->bones || (hd_n == 7 && hd_tx.spring)) && view_to_top((int8_t)psx_mod_read_byte(tj_actor(above) + 692u), a)) {
+            for (uint32_t k = 0; k < 9u; ++k) b[k] = (float)(int16_t)psx_mod_read_half(cam + 160u + 2u * k) / 4096.0f;
+            for (uint32_t k = 0; k < 3u; ++k) b[9 + k] = (float)(int32_t)psx_mod_read_word(cam + 180u + 4u * k);
+            chain(a, b, m);
+            s_hd_top = m;
+            top_open();
+            (void)hd_draw(0, ot, hd, &hd_tx, hd_bone, cam + 160u, s_top_cam.ofx, s_top_cam.ofy, s_top_cam.h, s_top_cam.xs, 1.0f);
+            top_close();
+            s_hd_top = NULL;
+        }
+    }
+    if ((int8_t)psx_mod_read_byte(ACTOR_NOFACE) != 0 || (s_unshown && !hd)) return 1;
 
     uint32_t prim = psx_mod_read_word(PRIM_PTR) & 0x00FFFFFFu;
-    for (int q = 0; q < 2; ++q) {
+    if (hd && hd_n == hd->bones && !hd_tx.spring) {
+        prim = hd_draw(prim, ot, hd, &hd_tx, hd_bone, cam + 160u, hd_p[0], hd_p[1], hd_p[2], hd_p[3], 1.0f);
+        psx_mod_write_word(PRIM_PTR, prim);
+        return 1;
+    }
+    for (int q = 0; q < 2 && !s_unshown; ++q) {
         const uint32_t sec = q ? quad : tri;
         const int nvx = q ? 4 : 3;
         const int32_t n = (int16_t)psx_mod_read_half(sec);
@@ -4736,6 +5441,8 @@ static int draw_actor_filter(struct CPUState* cpu, uint32_t address) {
                         (uint16_t)(w16 >> 16), uv, col);
         }
     }
+    if (hd && hd_n == 7 && hd_tx.spring)
+        prim = hd_draw(prim, ot, hd, &hd_tx, hd_bone, cam + 160u, hd_p[0], hd_p[1], hd_p[2], hd_p[3], 1.0f);
     psx_mod_write_word(PRIM_PTR, prim);
     return 1;
 }
@@ -4756,8 +5463,10 @@ void tj_native_heights_mid(const float was[4]) {
 }
 
 PSX_MOD_CONSTRUCTOR(psx_register_tomjerry_native_plugin) {
+    tj_state_add_local(&s_top_of, sizeof s_top_of, NULL, NULL);
     (void)psx_mod_register_activation_plugin("tomjerry.native", native_activate);
     (void)psx_mod_register_function_filter_plugin("tomjerry.native", FN_DRAW_MODEL, draw_model_filter);
+    (void)psx_mod_register_function_filter_plugin("tomjerry.native", FN_VIEW, view_begin_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.native", FN_DRAW_FLAT, draw_model_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.native", FN_DRAW_ACTOR, draw_actor_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.native", FN_FLOOR, floor_filter);

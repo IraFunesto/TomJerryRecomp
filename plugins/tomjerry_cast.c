@@ -20,6 +20,7 @@
 #include "mod_plugins.h"
 #include "tomjerry_cast_build.h"
 #include "tomjerry_outfit_build.h"
+#include "tomjerry_more.h"
 #include "tomjerry_icon_build.h"
 #include "tomjerry_state.h"
 
@@ -33,6 +34,7 @@
 #define RES_TOM      9u
 #define PAUSED_TOM   0x8006A548u     /* -> the text pad 2 pauses with, 52 bytes a language; pad 1's is the next word */
 #define LANGUAGES    7
+#define LANGUAGE     0x80032620u
 #define PAUSED_ROOM  32u             /* bytes for one of ours */
 /* the disc's texts, [language][Jerry, Tom] */
 static const uint32_t k_paused[LANGUAGES][2] = {
@@ -198,24 +200,27 @@ static int pack_dress(int slot, int actor, int who, uint32_t pack) {
 /* writes the pack at `pack` (guest) again for `wear` (Quackers, Spike, Toodles or
  * a costume of theirs) in place of the actor */
 static int pack_rebuild(int slot, int actor, int wear, uint32_t pack) {
-    const int who = cb_base(wear), worn = cb_outfit(wear);
-    static const char* const k_name[CAST_COUNT] = {"", "QUACKERS", "SPIKE", "TOODLES"};
+    const int who = cb_base(wear), worn = cb_outfit(wear), wo = wo_is(wear);
+    static const char* const k_names[CAST_COUNT] = {"", "QUACKERS", "SPIKE", "TOODLES"};
+    const uint32_t lang = psx_mod_read_word(LANGUAGE);
+#define k_name(w) (wo ? k_wo_name[wo_face(wear)][lang < LANGUAGES ? lang : 0] : k_names[w])
     static const struct { int model, colours; } k_tom[] = {{TMERGE1, V_TOM}, {TMERGE2, V_TOM}, {TOMVP, V_TOMVP}, {TOMC, V_TOMC}},
                                                 k_jerry[] = {{JMERGE1, V_JERRY}, {JMERGE2, V_JERRY}};
     const uint32_t cap = psx_mod_read_word(psx_mod_read_word(RES_INDEX) + 8u * (actor ? RES_TOM : RES_JERRY) + 4u);
     if (cap < 0x10000u || cap > 0x100000u || pack + cap > tj_ram_end()) return 0;
     if (worn && (cb_outfit_tom(wear) != actor || !tj_big_memory() || !art())) return 0;
+    memset(s_hd_model[slot & 3], 0, sizeof s_hd_model[0]);
     char name[32];
-    uint32_t n_m, n_v, n_a = 0, at = 8u;
-    snprintf(name, sizeof name, "%s.M3D", k_name[who]);
-    uint8_t* d_m = file_load(name, &n_m);
-    snprintf(name, sizeof name, "%s.VCT", k_name[who]);
-    uint8_t* d_v = file_load(name, &n_v);
+    uint32_t n_m = 0, n_v = 0, n_a = 0, at = 8u;
+    snprintf(name, sizeof name, "%s.M3D", k_name(who));
+    uint8_t* d_m = wo ? NULL : file_load(name, &n_m);
+    snprintf(name, sizeof name, "%s.VCT", k_name(who));
+    uint8_t* d_v = wo ? NULL : file_load(name, &n_v);
     uint8_t* d_a = NULL;
-    if (who != CAST_QUACKERS) { snprintf(name, sizeof name, "%s.M3A", k_name[who]); d_a = file_load(name, &n_a); }
+    if (who != CAST_QUACKERS && !wo) { snprintf(name, sizeof name, "%s.M3A", k_name(who)); d_a = file_load(name, &n_a); }
     uint8_t *was = malloc(cap), *now = calloc(1, cap), *far = tj_big_memory() ? calloc(1, FAR_ROOM) : NULL;
     CbModel own;
-    int ok = d_m && d_v && was && now && (far || !tj_big_memory()) && n_v >= 8u && cb_open(&own, d_m, n_m);
+    int ok = (wo ? wo_tom(wear) == actor && wo_have(wear) : d_m && d_v && n_v >= 8u && cb_open(&own, d_m, n_m)) && was && now && (far || !tj_big_memory());
     uint32_t place[100] = {0}, far_used = 0;
     if (ok) {
         for (uint32_t i = 0; i < cap; i += 4u) cb_w32(was + i, psx_mod_read_word(pack + i));
@@ -226,12 +231,13 @@ static int pack_rebuild(int slot, int actor, int wear, uint32_t pack) {
             uint32_t a, as, v, vs;
             CbModel body;
             ok = pack_file(res, &a, &as) && pack_file(col, &v, &vs) && a + as <= cap && v + vs <= cap && cb_open(&body, was + a, as) &&
-                 cb_mesh(&s_mesh, who, &own, d_v, n_v, &body, was + v, vs, res == TOMVP) &&
+                 (wo ? wo_mesh(&s_mesh, &body, was + v, vs, slot & 3, wo_ours((wear - CAST_MORE) / 2))
+                        : cb_mesh(&s_mesh, who, &own, d_v, n_v, &body, was + v, vs, res == TOMVP)) &&
                  (!worn || cb_dress_mesh(&s_mesh, NULL, wear, slot, body.bones, art(), 0, res == TOMVP && who != CAST_TOODLES));
             if (!ok) break;
             if (i == 0) s_full = s_mesh;
-            if (body.bones == 7 && !cb_spring(&s_mesh, &s_full, wear, slot)) { ok = 0; break; }
-            uint32_t size = model_put(&made, at, i, &body, who);
+            if (body.bones == 7 && !wo && !cb_spring(&s_mesh, &s_full, wear, slot)) { ok = 0; break; }
+            uint32_t size = model_put(&made, at, i, &body, wo ? CAST_OWN : who);
             if (!size) { ok = 0; break; }
             place[res] = at;
             at += (size + 3u) & ~3u;
@@ -250,6 +256,10 @@ static int pack_rebuild(int slot, int actor, int wear, uint32_t pack) {
     if (ok) {
         for (uint32_t i = 8u; i < cap; i += 4u) psx_mod_write_word(pack + i, cb_u32(now + i));
         for (uint32_t i = 0; far && i < FAR_ROOM; i += 4u) psx_mod_write_word(FAR_POLYS(slot) + i, cb_u32(far + i));
+        if (wo) {
+            for (int i = 0; i < 4; ++i) s_hd_model[slot & 3][i] = actor ? pack + place[TMERGE1 + i] : i < 2 ? pack + place[JMERGE1 + i] : 0u;
+            s_hd_who[slot & 3] = wear;
+        }
         memcpy(s_place[slot], place, sizeof place);
         /* "PAUSED BY TOM" in each language: the new name, in the room left at the end */
         const uint32_t text = pack + (cap & ~3u) - LANGUAGES * PAUSED_ROOM;
@@ -261,13 +271,14 @@ static int pack_rebuild(int slot, int actor, int wear, uint32_t pack) {
             char* in = strstr(o, own);
             if (!in) { s_paused[slot] = 0; break; }
             *in = 0;
-            snprintf(s, sizeof s, "%s%s%s", o, k_name[who], in + strlen(own));
+            snprintf(s, sizeof s, "%s%s%s", o, k_name(who), in + strlen(own));
             for (uint32_t i = 0; i < PAUSED_ROOM; i += 4u) psx_mod_write_word(text + l * PAUSED_ROOM + i, cb_u32((const uint8_t*)s + i));
         }
         s_pack[slot] = pack;
     }
     fprintf(stdout, ok ? "TOMJERRY CHARACTERS: %s plays as %s (%u of %u bytes, %u outside)\n" : "TOMJERRY CHARACTERS: %s cannot play as %s\n",
-            k_name[who], actor ? "Tom" : "Jerry", at, cap, far_used);
+            k_name(who), actor ? "Tom" : "Jerry", at, cap, far_used);
+#undef k_name
     fflush(stdout);
     free(d_m); free(d_v); free(d_a); free(was); free(now); free(far);
     return ok;
@@ -292,12 +303,12 @@ static int face_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     const uint32_t n = cpu->gpr[6] & 0xFFFFu;
     if (n < FACES_JERRY || n >= FACES_TOM + 8u) return 0;
-    const int who = g_tj_hud_slot >= 0 ? tj_four_cast(g_tj_hud_slot) : cast_as(n >= FACES_TOM);
+    const int who = wo_pic(g_tj_hud_slot >= 0 ? tj_four_cast(g_tj_hud_slot) : cast_as(n >= FACES_TOM));
     const int own_place = g_tj_hud_slot >= 0 && s_face_out[g_tj_hud_slot];
     if (own_place) cpu->gpr[6] = 256u + 8u * (uint32_t)g_tj_hud_slot + (n - FACES_JERRY & 7u);   /* (otherwise painted over the side's own) */
     /* the faces look at the middle of the picture: as drawn, Jerry's and Quackers' to
      * the right, the others' to the left */
-    const int x = (int16_t)cpu->gpr[4], right = who == CAST_QUACKERS || (who == CAST_OWN && n < FACES_TOM) || (cb_outfit(who) && !cb_outfit_tom(who)),
+    const int x = (int16_t)cpu->gpr[4], right = who == CAST_QUACKERS || (who == CAST_OWN && n < FACES_TOM) || (cb_outfit(who) && !cb_outfit_tom(who)) || (wo_is(who) && !wo_tom(who)),
               turned = (cpu->gpr[31] | 0x80000000u) == RA_FACE && right != (x < 256);
     if (!turned && !own_place) return 0;
     tj_hud_face(x, (int16_t)cpu->gpr[5], cpu->gpr[6], cpu->gpr[7], turned);
@@ -315,7 +326,7 @@ static void room_own(FaceRoom* r, const uint8_t* inf, int first, int n) {
 }
 static void room_find(FaceRoom* r, const uint8_t* sheet, const uint8_t* inf) {
     int here[2] = {0, 0}, colours = 0;
-    for (int i = 0; i < g_tj_four.n; ++i) if (tj_four_cast(i) == CAST_OWN) here[g_tj_four.pick[i] > 1] = 1;
+    for (int i = 0; i < g_tj_four.n; ++i) if (wo_pic(tj_four_cast(i)) == CAST_OWN) here[g_tj_four.pick[i] > 1] = 1;
     r->n = 0;
     if (!here[0]) room_own(r, inf, FACES_JERRY, 8);
     if (!here[1]) room_own(r, inf, FACES_TOM, 8);
@@ -333,9 +344,9 @@ static void room_find(FaceRoom* r, const uint8_t* sheet, const uint8_t* inf) {
 /* A character's eight small faces, from the game's own files: drawn once, while the
  * game starts (portraits_step). */
 static const CbFace* face_small(int who, int frame) {
-    static CbFace s_face[OUT_END][8];
-    static uint8_t s_has[OUT_END][8], *s_sheet, *s_inf;
-    if (who <= 0 || who >= OUT_END || frame < 0 || frame > 7) return NULL;
+    static CbFace s_face[CAST_ALL][8];
+    static uint8_t s_has[CAST_ALL][8], *s_sheet, *s_inf;
+    if (who <= 0 || who >= CAST_ALL || frame < 0 || frame > 7 || (wo_is(who) && !wo_have(who))) return NULL;
     if (!s_has[who][frame]) {
         uint32_t n = 0, m = 0;
         if (!s_sheet && (s_sheet = file_load("ONE512.BOT", &n)) && n < 2u * CB_SHEET_W * 256u) { free(s_sheet); s_sheet = NULL; }
@@ -359,15 +370,16 @@ static void faces_put(uint32_t at) {
         int next = 0;
         if (four) room_find(&room, was, inf);
         for (int p = 0; p < n; ++p) {
-            const int who = four ? tj_four_cast(p) : cast_as(p);
+            const int cast = four ? tj_four_cast(p) : cast_as(p), who = wo_pic(cast);
+            if (wo_is(cast) && wo_have(cast)) wo_sheet(now, p, cast);
             if (who == CAST_OWN) continue;
-            if (cb_outfit(who)) {                        /* the clothes' picture */
+            if (cb_outfit(cast)) {                        /* the clothes' picture */
                 static CbOutfitPic pic;
                 if (!outfit_make(who, p, &pic, NULL, NULL)) continue;
                 for (int j = 0; j < OUT_H; ++j) memcpy(now + 2 * (CB_SHEET_W * (64 * p + j) + OUT_X - 512), pic.image[j], 2 * OUT_W);
             }
             int same = p;
-            for (int q = 0; four && q < p; ++q) if (tj_four_cast(q) == who && s_face_out[q]) { same = q; break; }
+            for (int q = 0; four && q < p; ++q) if (wo_pic(tj_four_cast(q)) == who && s_face_out[q]) { same = q; break; }
             if (same < p) {
                 for (uint32_t i = 0; i < 128u; i += 4u) psx_mod_write_word(TJ_FACES + 128u * (uint32_t)p + i, psx_mod_read_word(TJ_FACES + 128u * (uint32_t)same + i));
                 s_face_out[p] = 1;
@@ -417,6 +429,7 @@ static int file_filter(struct CPUState* cpu, uint32_t address) {
     if (res == TMERGE1 || res == JMERGE1) {
         s_pack[slot] = 0;
         s_paused[slot] = 0;
+        memset(s_hd_model[slot & 3], 0, sizeof s_hd_model[0]);
         if (cast_as(slot) != CAST_OWN && tj_data_folder()[0]) (void)(cb_outfit(cast_as(slot)) && cb_base(cast_as(slot)) == CAST_OWN ? pack_dress : pack_rebuild)(slot, actor, cast_as(slot), pack);
     }
     if (!s_pack[slot] || s_pack[slot] != pack) return 0;
@@ -428,8 +441,8 @@ static int file_filter(struct CPUState* cpu, uint32_t address) {
 /* ---- the TWO PLAYER page: each player's character ----------------------------
  *
  * The page (FRONTEND.OVL 0x80046D70) shows Jerry over GIOCATORE 1 and Tom over
- * GIOCATORE 2, no choice. Here Square on a player's own pad goes to the next of
- * the five, the same as the other's too. The name is written under each
+ * GIOCATORE 2, no choice. Here left and right on a player's own pad go through
+ * all of them, the same as the other's too. The name is written under each
  * picture, and the portraits are put in video memory over Jerry's and Tom's. */
 #define FN_TEXT      0x8004776Cu     /* (text, x, y, w; h, grey, shining, centred) */
 #define RA_PAGE      0x80046E1Cu     /* the page's first text: once a picture */
@@ -438,7 +451,8 @@ static int file_filter(struct CPUState* cpu, uint32_t address) {
 #define MENU_SHEET   0x80050E20u     /* -> FEONE.INF, 16 bytes a picture, the last 2 unused */
 #define PORTRAIT(r)  (16u * (132u + (uint32_t)(r)))
 #define EDGE_P1      0x8003272Cu     /* pressed just now, one word a player */
-#define BTN_SQUARE   0x8000u
+#define BTN_LEFT     0x0080u
+#define BTN_SIDES    0x00A0u         /* left, right */
 #define FN_MATCH     0x8004DD30u     /* called at the end of the players' set-up */
 #define RA_MATCH     0x80041638u
 #define ACTOR_JERRY  0x8006CA28u
@@ -502,10 +516,12 @@ static uint8_t* menu_sheet(void) {
     return d;
 }
 
-static CbPortrait s_pic[OUT_END + 1];        /* Jerry, Quackers, Spike, Toodles, Tom, the costumes */
-static int pic_of(int role, int who) { return who == CAST_OWN ? (role ? CAST_COUNT : 0) : cb_outfit(who) ? who + 1 : who; }
+static CbPortrait s_pic[CAST_ALL + 1];       /* Jerry, Quackers, Spike, Toodles, Tom, the costumes, the others */
+static int pic_of(int role, int who) { who = wo_pic(who); return who == CAST_OWN ? (role ? CAST_COUNT : 0) : cb_outfit(who) || wo_is(who) ? who + 1 : who; }
 static int portrait_make(int role, int who) {
-    static uint8_t s_made[OUT_END + 1];
+    static uint8_t s_made[CAST_ALL + 1];
+    if (wo_is(who) && !wo_have(who)) return -1;
+    who = wo_pic(who);
     const int slot = pic_of(role, who);
     if (!s_made[slot]) {
         uint8_t* sheet = menu_sheet();
@@ -523,8 +539,8 @@ static int portrait_make(int role, int who) {
 static void portraits_step(int i) {
     if (!tj_data_folder()[0]) return;
     if (!i) { (void)portrait_make(0, CAST_OWN); (void)portrait_make(1, CAST_OWN); return; }
-    (void)portrait_make(i > 1 && i < CAST_COUNT, i);
-    for (int frame = 0; frame < 8; ++frame) (void)face_small(i, frame);
+    (void)portrait_make(wo_is(i) ? wo_tom(i) : i > 1 && i < CAST_COUNT, i);
+    for (int frame = 0; frame < 8; ++frame) (void)face_small(wo_pic(i), frame);
 }
 /* a player's picture in the place of the page's own (Jerry's, Tom's); the
  * sheet's table remembers (its unused halfword, 0 the own one): it is loaded
@@ -548,11 +564,17 @@ static int portrait_show(struct CPUState* cpu, int player) {
  * leave free (640..895, 0..127; their colours in the rows after). */
 #define RA_PAGE_P1   0x80046E9Cu     /* PLAYER 1, PLAYER 2 */
 #define RA_PAGE_P2   0x80046EE8u
-#define LANGUAGE     0x80032620u
 #define BTN_L        0x0400u
 #define BTN_R        0x0800u
 #define BTN_RULE     0x0300u         /* L2, R2 */
 static const char* const k_five[5] = {"JERRY", "QUACKERS", "TOM", "SPIKE", "TOODLES"};
+int tj_cast_extra(int pick, int skin) { const int w = wo_cast(pick, skin); return w && (wo_ours((w - CAST_MORE) / 2) || wo_allowed()) && wo_have(w) ? w : CAST_OWN; }
+int tj_cast_wide(int actor) {
+    const int who = actor < 0 ? CAST_OWN : cast_as(actor);
+    static const uint8_t k[14] = {0, 62, 68, 58, [12] = 60};     /* (by wo_face; 12: Tiny) */
+    return wo_is(who) && wo_face(who) < 14 ? k[wo_face(who)] : 0;
+}
+uint32_t tj_cast_files(void) { return tj_big_memory() ? wo_files() : 0u; }
 static const char* const k_costume[LANGUAGES][OUT_END - OUT_THIEF] = {
     {"THIEF", "FRENCHMAN", "POLICEMAN", "TYROLEAN", "MUSKETEER", "SWIMMER", "WINTER", "SAILOR", "MUSKETEER", "SWIMSUIT", "HOLIDAY", "COWBOY", "SHERIFF", "DEVIL", "SKIER", "PILOT", "BEACH", "EXPLORER", "GALA"},
     {"VOLEUR", "FRANCAIS", "POLICIER", "TYROLIEN", "MOUSQUETAIRE", "BAIGNEUR", "HIVER", "MARIN", "MOUSQUETAIRE", "MAILLOT", "VACANCES", "COWBOY", "SHERIF", "DIABLE", "SKIEUR", "AVIATEUR", "PLAGE", "EXPLORATRICE", "GALA"},
@@ -564,25 +586,41 @@ static const char* const k_costume[LANGUAGES][OUT_END - OUT_THIEF] = {
 static const char* pick_name(int p) {
     const uint32_t l = psx_mod_read_word(LANGUAGE);
     const int who = tj_four_cast(p);
-    return cb_outfit(who) ? k_costume[l < LANGUAGES ? l : 0][who - OUT_THIEF] : k_five[g_tj_four.pick[p]];
+    return wo_is(who) ? wo_label(who, l) : cb_outfit(who) ? k_costume[l < LANGUAGES ? l : 0][who - OUT_THIEF] : k_five[g_tj_four.pick[p] < 0 ? 0 : g_tj_four.pick[p] > 4 ? 2 : g_tj_four.pick[p]];
 }
-/* Each player chooses in two steps: Square the character, Cross takes it;
- * Square the costume (everyone has some), Cross takes it. Triangle goes
- * a step back. The page is left once player 1 is ready, and with it whoever
- * has begun to choose. */
+void tj_music_keep(struct CPUState* cpu);
+/* Each player chooses in two steps: left and right the character, Cross takes it;
+ * left and right the costume (everyone has some), Cross takes it. Triangle goes
+ * a step back. On one PC the page is left once player 1 is ready, and with it
+ * whoever has begun to choose (there may be one controller only); online
+ * everybody is there, and all have to be ready. */
 enum { STEP_WHO, STEP_SKIN, STEP_READY };
 #define BTN_CROSS    0x4000u
 #define BTN_TRIANGLE 0x1000u
-static struct { uint32_t seen, held[4]; int32_t step[4], begun[4]; } s_choose;
-static int skins(int pick) { int n = 0; while (n < 7 && k_cast_wear[pick][n]) ++n; return n; }
+enum { ROW_WHO, ROW_HEALTH, ROW_SPECIALS };       /* up and down: each its own, the specials player 1's */
+static struct { uint32_t seen, held[4], stick[2], hid[2]; int32_t step[4], begun[4], row[4], health[2]; } s_choose = {.health = {100, 100}};
+/* health at the start, of 100: the game's own two, and ours for players 3 and 4 */
+#define HEALTH_P1    0x80032640u
+int tj_cast_health(int p) { return p < 2 ? (int16_t)psx_mod_read_half(HEALTH_P1 + 2u * (uint32_t)p) : s_choose.health[p - 2]; }
+static void health_step(int p, int way) {
+    int v = tj_cast_health(p) + way;
+    v = v < 5 ? 5 : v > 100 ? 100 : v;                       /* (the game's own ends) */
+    if (p < 2) psx_mod_write_half(HEALTH_P1 + 2u * (uint32_t)p, (uint16_t)v); else s_choose.health[p - 2] = v;
+}
+static int skins(int pick) { int n = 0; if (pick < 0 || pick > 4) return wo_skins(pick); while (pick < 5 && n < 7 && k_cast_wear[pick][n]) ++n; return n; }
 int tj_cast_wear(int pick, int skin) { return skin > 0 && skin <= skins(pick) && tj_big_memory() ? k_cast_wear[pick][skin - 1] : 0; }
 static int has_skins(int p) { return tj_big_memory() && skins(g_tj_four.pick[p]); }
-static void pick_next(int p) {
+static void pick_step(int p, int way) {
     int32_t *who = &g_tj_four.pick[p], *skin = &g_tj_four.skin[p];
-    if (s_choose.step[p] == STEP_SKIN) { *skin = (*skin + 1) % (skins(*who) + 1); return; }
+    if (s_choose.step[p] == STEP_SKIN) { const int n = skins(*who) + 1; *skin = (*skin + way + n) % n; return; }
     if (s_choose.step[p] == STEP_READY) return;
     *skin = 0;
-    *who = (*who + 1) % 5;
+    /* Jerry (0), Quackers, Uncle Pecos (-4), Peep (-7); Tom (2), Spike, Toodles, Tiny (10); who is not there is passed over */
+    static const int8_t k_order[18] = {0, -3, 1, -1, -2, -4, -5, -6, -7, 2, 9, 3, 4, 5, 6, 7, 8, 10};
+    int at = 0;
+    for (int i = 0; i < 18; ++i) if (k_order[i] == *who) at = i;
+    do at = (at + way + 18) % 18; while ((k_order[at] < 0 || k_order[at] > 4) && !wo_offered(k_order[at]));
+    *who = k_order[at];
 }
 /* the sides' colours, on the page and in the match (everyone for himself: the
  * green of the game's own bars) */
@@ -599,13 +637,14 @@ static int panel_x(int x, int y, int width) {
     if (x + width > right) x = right - width;
     return x < left + 1 ? left + 1 : x;
 }
-static int text_at(struct CPUState* cpu, const char* t, int middle, int y, int size) {
+static int text_lit(struct CPUState* cpu, const char* t, int middle, int y, int size, int lit) {
     char s[32] = {0};
     const int n = snprintf(s, sizeof s, "%s", t);
-    const uint32_t text = cpu->gpr[29] - 32u, a[8] = {text, (uint32_t)panel_x(middle - n * size / 2, y, n * size), (uint32_t)y, (uint32_t)size, (uint32_t)size, 0u, 0u, 0u};
+    const uint32_t text = cpu->gpr[29] - 32u, a[8] = {text, (uint32_t)panel_x(middle - n * size / 2, y, n * size), (uint32_t)y, (uint32_t)size, (uint32_t)size, 0u, (uint32_t)lit, 0u};
     for (uint32_t i = 0; i < sizeof s; i += 4u) psx_mod_write_word(text + i, cb_u32((const uint8_t*)s + i));
     return guest_call(cpu, FN_TEXT, 32u, a, 8);
 }
+static int text_at(struct CPUState* cpu, const char* t, int middle, int y, int size) { return text_lit(cpu, t, middle, y, size, 0); }
 static int packet_put(struct CPUState* cpu, const uint32_t* w, uint32_t n) {
     const uint32_t at = cpu->gpr[29] - 64u, a[1] = {at};
     psx_mod_write_word(at, 0x00FFFFFFu | n << 24);
@@ -625,11 +664,59 @@ static void two_pictures(uint32_t sp, int on) {
     }
 }
 int tj_big_memory(void);
-static struct { uint32_t seen, was[2], have; int32_t shown[4]; } s_four;   /* the same on every PC online */
+static struct { uint32_t seen, have; int32_t shown[4]; } s_four;   /* the same on every PC online */
 #define s_seen  s_four.seen
-#define s_was   s_four.was
 #define s_have  s_four.have
 #define s_shown s_four.shown
+/* The page's own reading of the pads is not enough: it has two lines, moved by
+ * player 1 alone, and left and right are the health on the first. So the game is
+ * told only what it still does by itself, the specials. What is held must stay as
+ * it was read: a press is what is held now and was not a moment ago, and without
+ * it every picture was a new press. It is hidden for the page's own use only. */
+#define PAGE_IDLE    0x80052E48u     /* pictures until the page goes back by itself */
+#define HELD_P1      0x80032744u     /* held, one word a player */
+#define STICK_P1     0x800332B4u     /* across, down; 6 bytes a player */
+#define BTN_UP       0x0010u
+#define BTN_DOWN     0x0040u
+#define BTN_WAYS     0x00F0u
+static void page_held_back(void) {
+    for (uint32_t p = 0; p < 2u; ++p) {
+        if (s_choose.hid[p]) psx_mod_write_word(HELD_P1 + 4u * p, psx_mod_read_word(HELD_P1 + 4u * p) | s_choose.hid[p]);
+        s_choose.hid[p] = 0;
+    }
+}
+/* what a player pressed just now, and holds; the stick counts as the arrows */
+static uint32_t page_keys(int p, int fresh, uint32_t* held) {
+    if (p > 1) {
+        *held = tj_four_buttons(p);
+        const uint32_t edge = fresh ? 0u : *held & ~s_choose.held[p];
+        s_choose.held[p] = *held;
+        return edge;
+    }
+    const uint32_t at = STICK_P1 + 6u * (uint32_t)p, x = psx_mod_read_byte(at), y = psx_mod_read_byte(at + 1u);
+    const uint32_t stick = (x < 0x1Eu ? BTN_LEFT : x >= 0xE7u ? BTN_SIDES & ~BTN_LEFT : 0u) | (y < 0x1Eu ? BTN_UP : y >= 0xE7u ? BTN_DOWN : 0u);
+    uint32_t edge = psx_mod_read_word(EDGE_P1 + 4u * (uint32_t)p);
+    if (!fresh) edge |= stick & ~s_choose.stick[p];
+    s_choose.stick[p] = stick;
+    *held = psx_mod_read_word(HELD_P1 + 4u * (uint32_t)p) | stick;
+    psx_mod_write_byte(at, 128u); psx_mod_write_byte(at + 1u, 128u);
+    return edge;
+}
+/* the arrows on a player's row; 1: something to hear */
+static int page_ways(int p, uint32_t edge, uint32_t held) {
+    int32_t* row = &s_choose.row[p];
+    const int32_t was = *row, last = p ? ROW_HEALTH : ROW_SPECIALS;
+    if (edge & BTN_UP && *row > ROW_WHO) --*row;
+    if (edge & BTN_DOWN && *row < last) ++*row;
+    if (*row != was) return 1;
+    if (s_choose.step[p] == STEP_READY) return 0;
+    if (*row == ROW_HEALTH && held & BTN_SIDES) health_step(p, held & BTN_LEFT ? -1 : 1);
+    if (*row != ROW_WHO || !(edge & BTN_SIDES)) return 0;
+    pick_step(p, edge & BTN_LEFT ? -1 : 1);
+    const int32_t mine = g_tj_four.pick[p];
+    if (!tj_big_memory() && p < 2 && (mine > 1) == (g_tj_four.pick[p ^ 1] > 1)) { g_tj_four.pick[p ^ 1] = mine > 1 ? 0 : 2; s_choose.step[p ^ 1] = STEP_WHO; }     /* the other goes across */
+    return 1;
+}
 /* the page's buttons, before the game sees them: (edge, page) -> page */
 #define FN_ACTION    0x8004F820u
 #define RA_CHOOSE    0x800470ACu
@@ -637,20 +724,24 @@ static int choose_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     if ((cpu->gpr[31] | 0x80000000u) != RA_CHOOSE || !tj_data_folder()[0]) return 0;
     const uint32_t now = psx_mod_read_word(0x800332CCu);
-    const int fresh = now - s_choose.seen > 8u, n = g_tj_four.n;
+    const int fresh = now - s_choose.seen > 8u, n = g_tj_four.n, online = tj_online_playing();
+    if (fresh) tj_music_keep(cpu);
     s_choose.seen = now;
-    if (fresh) { memset(s_choose.step, 0, sizeof s_choose.step); memset(s_choose.begun, 0, sizeof s_choose.begun); }
+    if (fresh) { memset(s_choose.step, 0, sizeof s_choose.step); memset(s_choose.begun, 0, sizeof s_choose.begun); memset(s_choose.row, 0, sizeof s_choose.row); }
     int sound = 0, back = 0;
     for (int p = 0; p < 4; ++p) {
-        if (p >= n) { s_choose.step[p] = s_choose.begun[p] = 0; continue; }
-        uint32_t edge = p < 2 ? psx_mod_read_word(EDGE_P1 + 4u * (uint32_t)p) : 0u;
-        if (p > 1) {
-            const uint32_t held = tj_four_buttons(p);
-            edge = fresh ? 0u : held & ~s_choose.held[p];
-            s_choose.held[p] = held;
+        if (p >= n) { s_choose.step[p] = s_choose.begun[p] = s_choose.row[p] = 0; continue; }
+        uint32_t held;
+        const uint32_t edge = page_keys(p, fresh, &held);
+        if (held & BTN_WAYS) psx_mod_write_word(PAGE_IDLE, 1800u);
+        if (page_ways(p, edge, held)) sound = 2;
+        if (!p) {
+            const uint32_t ways = s_choose.row[0] == ROW_SPECIALS && sound != 2 ? edge & BTN_SIDES : 0u;
+            psx_mod_write_word(EDGE_P1, (psx_mod_read_word(EDGE_P1) & ~BTN_WAYS) | ways);
+            cpu->gpr[19] = s_choose.row[0] == ROW_SPECIALS;                                        /* the page's line */
         }
         int32_t* step = &s_choose.step[p];
-        if (edge & (BTN_CROSS | BTN_SQUARE)) s_choose.begun[p] = 1;
+        if (edge & (BTN_CROSS | BTN_SIDES)) s_choose.begun[p] = 1;
         if (edge & BTN_CROSS && *step != STEP_READY) { *step = *step == STEP_WHO && has_skins(p) ? STEP_SKIN : STEP_READY; sound = 5; }
         else if (edge & BTN_TRIANGLE) {
             if (*step) { *step = *step == STEP_READY && has_skins(p) ? STEP_SKIN : STEP_WHO; sound = 4; }
@@ -658,13 +749,19 @@ static int choose_filter(struct CPUState* cpu, uint32_t address) {
         }
     }
     int go = s_choose.step[0] == STEP_READY;
-    for (int p = 1; p < n; ++p) go &= !s_choose.begun[p] || s_choose.step[p] == STEP_READY;
+    for (int p = 1; p < n; ++p) go &= s_choose.step[p] == STEP_READY || (online ? tj_online_lost(p) : !s_choose.begun[p]);
     if (go) { memset(s_choose.step, 0, sizeof s_choose.step); memset(s_choose.begun, 0, sizeof s_choose.begun); }
     else if (sound) { const uint32_t a[2] = {(uint32_t)sound, 15u}; if (!guest_call(cpu, FN_SOUND, 0u, a, 2)) return 1; }
+    for (uint32_t p = 0; p < 2u; ++p) {
+        const uint32_t held = psx_mod_read_word(HELD_P1 + 4u * p);
+        if ((go || back) && !p) continue;                        /* (with Cross the page does not look at the first's) */
+        s_choose.hid[p] = held & BTN_SIDES;
+        psx_mod_write_word(HELD_P1 + 4u * p, held & ~BTN_SIDES);
+    }
     cpu->gpr[4] = go ? BTN_CROSS : back ? BTN_TRIANGLE : 0u;      /* (the game makes the sound of these) */
     return 0;
 }
-/* under the name: what Square changes now */
+/* under the name: what left and right change now */
 static const char* step_text(int p) { return s_choose.step[p] == STEP_SKIN ? "SKIN" : s_choose.step[p] == STEP_READY ? "OK" : ""; }
 
 int tj_four_page_shown(void) { return g_tj_four.n > 2 && psx_mod_read_word(0x800332CCu) - s_seen < 8u; }
@@ -672,7 +769,7 @@ static int four_page(struct CPUState* cpu) {
     const uint32_t now = psx_mod_read_word(0x800332CCu), sp = cpu->gpr[29];
     const uint32_t e = psx_mod_read_word(EDGE_P1);
     int sound = 0;
-    if (now - s_seen > 8u) { s_have = 0; s_was[0] = s_was[1] = ~0u; }
+    if (now - s_seen > 8u) s_have = 0;
     s_seen = now;
     const int online = tj_online_playing();              /* as many as there are PCs */
     if (!online && e & (BTN_L | BTN_R)) { g_tj_four.n = e & BTN_R ? g_tj_four.n % 4 + (g_tj_four.n == 4 ? 2 : 1) : g_tj_four.n == 2 ? 4 : g_tj_four.n - 1; sound = 1; }
@@ -683,15 +780,6 @@ static int four_page(struct CPUState* cpu) {
     two_pictures(sp, n < 3);
     if (n > 2) {
         if (e & BTN_RULE) { g_tj_four.teams = !g_tj_four.teams; sound = 1; }
-        for (int p = 0; p < n; ++p) {
-            uint32_t edge = p < 2 ? psx_mod_read_word(EDGE_P1 + 4u * (uint32_t)p) : 0u;
-            if (p > 1) {
-                const uint32_t held = tj_four_buttons(p);
-                edge = held & ~s_was[p - 2];
-                s_was[p - 2] = held;
-            }
-            if (edge & BTN_SQUARE) { pick_next(p); sound = 1; }
-        }
     }
     if (sound) { const uint32_t a[2] = {2u, 15u}; if (!guest_call(cpu, FN_SOUND, 0u, a, 2)) return 0; }
     if (n < 3) {
@@ -715,16 +803,21 @@ static int four_page(struct CPUState* cpu) {
         }
         static const uint8_t k_green[3] = {0, 255, 0};
         const uint8_t* k = tj_four_teams() ? g_tj_colour[who > 1] : k_green;
-        const uint32_t bar[5] = {0x28000000u | k[0] | (uint32_t)k[1] << 8 | (uint32_t)k[2] << 16, XY(x + 11, y + 57), XY(x + 78, y + 57), XY(x + 11, y + 73), XY(x + 78, y + 73)};
+        const uint32_t bar[5] = {0x28000000u | k[0] | (uint32_t)k[1] << 8 | (uint32_t)k[2] << 16, XY(x + 11, y + 57), XY(x + 78, y + 57), XY(x + 11, y + 71), XY(x + 78, y + 71)};
+        const int left = x + 11 + 67 * tj_cast_health(p) / 100;
+        const uint32_t gone[5] = {0x280000FFu, XY(left, y + 57), XY(x + 78, y + 57), XY(left, y + 71), XY(x + 78, y + 71)};
         const uint32_t clut = (uint32_t)((128 + p) << 6 | 640 >> 4) << 16, page = (uint32_t)(1 << 7 | (10 + p)) << 16;
         /* only what is ours: past it the page has whatever the book left there */
         const uint32_t last = CB_PIC - 1, pic[9] = {0x2C808080u, XY(x, y), clut, XY(x + 78, y), page | last, XY(x, y + 76), last << 8, XY(x + 78, y + 76), last << 8 | last};
-        if (!packet_put(cpu, bar, 5) || !packet_put(cpu, pic, 9)) return 0;
+        if (!packet_put(cpu, bar, 5) || (left < x + 78 && !packet_put(cpu, gone, 5)) || !packet_put(cpu, pic, 9)) return 0;
         snprintf(t, sizeof t, "%d", p + 1);
         if (!text_at(cpu, t, mid, 134, 16)) return 0;
-        snprintf(t, sizeof t, "%s%s", s_choose.step[p] == STEP_READY ? "" : "\4", pick_name(p));
+        const int choosing = s_choose.step[p] != STEP_READY;
+        const int life = choosing && s_choose.row[p] == ROW_HEALTH, lit = choosing && s_choose.row[p] <= ROW_HEALTH;
+        if (life) snprintf(t, sizeof t, "< %d >", tj_cast_health(p));      /* (no room for arrows beside the bar) */
+        else snprintf(t, sizeof t, lit ? "<%s>" : "%s", pick_name(p));
         const int row = (n == 4 && longest > 7) || longest > 10 ? 242 + 13 * (p & 1) : 250;      /* (long ones on two rows) */
-        if (!text_at(cpu, t, mid, row, 11)) return 0;
+        if (!text_lit(cpu, t, life ? mid - 8 : mid, row, life ? 13 : 11, lit)) return 0;
         if (*step_text(p) && !text_at(cpu, step_text(p), mid, 268, 13)) return 0;
     }
     snprintf(t, sizeof t, "L1 R1   %d %s", n, w[0]);
@@ -735,6 +828,7 @@ static int four_page(struct CPUState* cpu) {
 
 static int page_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
+    if (!s_calling && (cpu->gpr[31] | 0x80000000u) == RA_PAGE) page_held_back();
     if (!s_calling && tj_big_memory() && tj_data_folder()[0]) {
         const uint32_t ra = cpu->gpr[31] | 0x80000000u;
         if (ra == RA_PAGE) {
@@ -746,15 +840,6 @@ static int page_filter(struct CPUState* cpu, uint32_t address) {
     const uint32_t sheet = psx_mod_read_word(MENU_SHEET);
     if (sheet < 0x80010000u || sheet >= tj_ram_end()) return 0;
     const uint32_t sp = cpu->gpr[29];
-    int pressed = 0;
-    for (int p = 0; p < 2; ++p) {
-        if (!(psx_mod_read_word(EDGE_P1 + 4u * (uint32_t)p) & BTN_SQUARE)) continue;
-        int32_t *mine = &g_tj_four.pick[p], *its = &g_tj_four.pick[p ^ 1];
-        pick_next(p);
-        if (!tj_big_memory() && (*mine > 1) == (*its > 1)) *its = *mine > 1 ? 0 : 2, s_choose.step[p ^ 1] = STEP_WHO;     /* the other goes across */
-        pressed = 1;
-    }
-    if (pressed) { const uint32_t a[2] = {2u, 15u}; if (!guest_call(cpu, FN_SOUND, 0u, a, 2)) return 1; }
     for (int p = 0; p < 2; ++p) {
         if (!portrait_show(cpu, p)) return 1;
         const uint32_t e = sheet + PORTRAIT(p), q = sp + (p ? 224u : 76u);
@@ -762,12 +847,11 @@ static int page_filter(struct CPUState* cpu, uint32_t address) {
         psx_mod_write_byte(q + 13u, (uint8_t)v0); psx_mod_write_byte(q + 21u, (uint8_t)v0);
         psx_mod_write_byte(q + 29u, (uint8_t)v1); psx_mod_write_byte(q + 37u, (uint8_t)v1);
         psx_mod_write_half(q + 14u, (uint16_t)(psx_mod_read_half(e + 6u) << 6 | psx_mod_read_half(e + 4u) >> 4));
-        /* the button (letter 4 of the menu's) and the name */
-        char s[24] = {0};
-        const int n = snprintf(s, sizeof s, "%s%s", s_choose.step[p] == STEP_READY ? "" : "\4 ", pick_name(p)), size = 16;
-        const uint32_t text = sp - 32u, a[8] = {text, (uint32_t)panel_x((p ? 439 : 224) - n * size / 2, 288, n * size), 288u, (uint32_t)size, (uint32_t)size, 0u, 0u, 0u};
-        for (uint32_t i = 0; i < sizeof s; i += 4u) psx_mod_write_word(text + i, cb_u32((const uint8_t*)s + i));
-        if (!guest_call(cpu, FN_TEXT, 32u, a, 8)) return 1;
+        char s[24];
+        const int mid = p ? 439 : 224, choosing = s_choose.step[p] != STEP_READY, who = choosing && s_choose.row[p] == ROW_WHO;
+        snprintf(s, sizeof s, who ? "< %s >" : "%s", pick_name(p));
+        if (!text_lit(cpu, s, mid, 288, 16, who)) return 1;
+        if (choosing && s_choose.row[p] == ROW_HEALTH && (!text_lit(cpu, "<", mid - 74, 256, 18, 1) || !text_lit(cpu, ">", mid + 74, 256, 18, 1))) return 1;
         if (*step_text(p) && !text_at(cpu, step_text(p), p ? 439 : 224, 306, 13)) return 1;
     }
     return 0;
@@ -787,6 +871,7 @@ void tj_cast_paused(int pad, int slot) {
 static int match_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     if ((cpu->gpr[31] | 0x80000000u) != RA_MATCH) return 0;
+    if (tj_ready_wait(cpu)) return 1;
     const int swap = tj_cast_swapped();
     if (swap) {
         for (uint32_t i = 668u; i <= 680u; i += 4u) swap_words(ACTOR_JERRY + i, ACTOR_TOM + i);   /* stick, held, pressed, touched */
@@ -803,7 +888,7 @@ static int match_filter(struct CPUState* cpu, uint32_t address) {
 
 static void cast_activate(void) {
     char v[32];
-    psx_mod_add_startup_work(OUT_END, portraits_step);
+    psx_mod_add_startup_work(CAST_ALL, portraits_step);
     static const struct { const char* name; int who; } k[] = {{"quackers", CAST_QUACKERS}, {"thief", OUT_THIEF}, {"french", OUT_FRENCH},
         {"musketeer", OUT_MUSKET_J}, {"swimmer", OUT_BATHER}, {"winter", OUT_WINTER}, {"sailor", OUT_SAILOR}, {"skier", OUT_SKIER}, {"pilot", OUT_PILOT},
         {"spike", CAST_SPIKE}, {"toodles", CAST_TOODLES}, {"police", OUT_POLICE}, {"tyrolean", OUT_TYROL},
@@ -834,5 +919,7 @@ PSX_MOD_CONSTRUCTOR(psx_register_tomjerry_cast_plugin) {
     tj_state_add_more(s_face_out, sizeof s_face_out);
     tj_state_add_more(&s_four, sizeof s_four);
     tj_state_add_more(&s_choose, sizeof s_choose);
+    tj_state_add_more(s_hd_model, sizeof s_hd_model);
+    tj_state_add_more(s_hd_who, sizeof s_hd_who);
     (void)psx_mod_register_function_filter_plugin("tomjerry.characters", FN_ACTION, choose_filter);
 }

@@ -8,6 +8,7 @@
  * game's memory is the same on every PC, whatever each one shows. */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cpu_state.h"
@@ -24,6 +25,7 @@
 #define WORDS       0x806F7600u      /* 8 bytes, [buffer][view], then the lines' two */
 #define CALL        0x1E544A00u
 #define LINES       0x80u
+#define VIEW_IS     0x40u            /* + the only view shown on this PC + 1 (tomjerry_four.c, place) */
 #define XY(x, y) ((uint32_t)(uint16_t)(int16_t)(y) << 16 | (uint16_t)(int16_t)(x))
 
 void gpu_write_gp0(uint32_t val);
@@ -100,12 +102,13 @@ static int hud_filter(struct CPUState* cpu, uint32_t address) {
     for (int i = 0; i < n; ++i) {
         const uint32_t a = tj_actor(i);
         const int tom = psx_mod_read_byte(a + 237u) != 190u;
-        s_pic[buf][view].who[i].health = rs(a + 684u);
+        s_pic[buf][view].who[i].health = tj_health(i);
         s_pic[buf][view].who[i].colour = 0x00FFFFFFu;
         if (tj_four_teams()) s_pic[buf][view].who[i].colour = g_tj_colour[tom][0] | (uint32_t)g_tj_colour[tom][1] << 8 | (uint32_t)g_tj_colour[tom][2] << 16;
         s_pic[buf][view].who[i].name[0] = 0;
         if (tj_online_playing()) tj_online_name(i ^ swap, s_pic[buf][view].who[i].name, sizeof s_pic[buf][view].who[i].name);
-        s_pic[buf][view].who[i].on = s_pic[buf][view].who[i].health > 0 && psx_mod_read_byte(a + 692u) == psx_mod_read_byte(me + 692u) && !tj_unseen(a) &&
+        /* (the name goes when the body does) */
+        s_pic[buf][view].who[i].on = (s_pic[buf][view].who[i].health > 0 || (n > 2 && !tj_gone(i))) && psx_mod_read_byte(a + 692u) == psx_mod_read_byte(me + 692u) && !tj_unseen(a) &&
             tj_over_head(cpu, a, tom ? 215 : 125, &s_pic[buf][view].who[i].x, &s_pic[buf][view].who[i].y);
     }
     add(rw(HUD_LIST) + 4u, WORDS + 8u * (4u * buf + (uint32_t)view), CALL | buf << 2 | (uint32_t)view);
@@ -144,9 +147,34 @@ static void text(const char* t, int middle, int y, int w, int h, uint32_t colour
 }
 
 static void draw(int n) {
+    if ((n & 0xC0) == (int)VIEW_IS) { tj_online_list_view((n & 7) - 1); return; }
     if (n & (int)LINES) {
         const int base = s_line[n & 1].base, players = s_line[n & 1].players;
-        if (base < 0 || tj_online_view() >= 0) return;
+        int x[4], y[4];
+        if (base < 0) return;
+        if (tj_top_draw(n & 1, base, tile, x, y)) {              /* the level from above */
+            for (int i = 0; i < players && i < 4; ++i) {
+                char name[32], number[8];
+                if (x[i] < -900) continue;
+                tj_online_name(i, name, 16);
+                if (tj_health_text(tj_health(i), number)) { strcat(name, " "); strcat(name, number); }
+                const int tom = psx_mod_read_byte(tj_actor(i) + 237u) != 190u;
+                const uint32_t team = (uint32_t)g_tj_colour[tom][0] | (uint32_t)g_tj_colour[tom][1] << 8 | (uint32_t)g_tj_colour[tom][2] << 16;
+                text(name, x[i], y[i] - 11, 8, 9, tj_four_teams() ? team : 0xFFFFFFu, -400, 912);
+            }
+            tj_watch_draw();
+            tj_online_whole_picture(0);
+            return;
+        }
+        if (tj_online_view() >= 0) {
+            tj_online_whole_picture(1);
+            gpu_write_gp0(0xE3000000u | (uint32_t)base << 10);
+            gpu_write_gp0(0xE4000000u | (uint32_t)(base + 239) << 10 | 511u);
+            gpu_write_gp0(0xE5000000u | (uint32_t)base << 11);
+            tj_watch_draw();
+            tj_online_whole_picture(0);
+            return;
+        }
         gpu_write_gp0(0xE3000000u | (uint32_t)base << 10);
         gpu_write_gp0(0xE4000000u | (uint32_t)(base + 239) << 10 | 511u);
         gpu_write_gp0(0xE5000000u | (uint32_t)base << 11);
@@ -230,14 +258,24 @@ static int touch_filter(struct CPUState* cpu, uint32_t address) {
  * the option asks for the demo. */
 #define FN_MENU_FRAME 0x800432A8u
 #define MENU_PAGE     0x80052E44u
+#define FN_VSYNC      0x8001E63Cu   /* (0): until the next VBlank */
 #define DEMO_IN       0x80052E48u
 static int demo_wanted(void) {
     char v[16];
     return psx_mod_option_value("tomjerry.widescreen", "widescreen", "menu_demo", v, sizeof v) && !strcmp(v, "on");
 }
 static int menu_filter(struct CPUState* cpu, uint32_t address) {
-    (void)cpu; (void)address;
+    (void)address;
     if (rw(FN_MENU_FRAME + 0x3Cu) != 0x8C422E48u) return 0;    /* another overlay */
+    if (tj_start_still()) {
+        /* The menu goes on when all the PCs are there. The call is made again after the next
+         * VBlank, what was drawn last stays: left out, the menu went round many times a picture,
+         * each time clearing its panel and writing on it, and the words trembled. */
+        static const uint32_t zero[1] = {0};
+        const uint32_t back = cpu->gpr[31];
+        if (tj_call(cpu, FN_VSYNC, zero, 1)) cpu->gpr[31] = back - 8u;
+        return 1;
+    }
     g_tj_pauser = 0;                                           /* the match was left from its pause */
     if (rw(MENU_PAGE) != 0 || tj_online_page() || tj_settings_page() || tj_online_playing() || !demo_wanted()) psx_mod_write_word(DEMO_IN, 1800u);
     return 0;

@@ -36,7 +36,19 @@ if(NOT IS_DIRECTORY "${PSX_PRELOADED_MODS}")
     set(PSX_PRELOADED_MODS "NONE")
 endif()
 
+# The game as plain C (tools/port): made beside the usual generated code, from
+# the player's own disc; the usual code stays the default.
+option(TJ_PORT "Build the ported game code of build-port-gen/port" OFF)
+set(_TJ_FULL_GLOB "generated/SLES_031.81_full_*.c")
+set(_TJ_PORT_ARGS "")
+if(TJ_PORT)
+    set(_TJ_PORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build-port-gen/port")
+    set(_TJ_FULL_GLOB "${_TJ_PORT_DIR}/SLES_031.81_full_*.c")
+    set(_TJ_PORT_ARGS GAME_OVERLAY_STATIC_C "${_TJ_PORT_DIR}/overlays_static.c")
+endif()
+
 psxrecomp_add_game_runtime(psx-runtime
+    ${_TJ_PORT_ARGS}
     PRELOADED_MODS_DIR "${PSX_PRELOADED_MODS}"
     # ENABLE_NETPLAY_IF_PRESENT
     # NETPLAY_LOBBY_URL "ws://netplay.retcomm.net:8765"
@@ -47,7 +59,7 @@ psxrecomp_add_game_runtime(psx-runtime
     LAUNCHER_BOXART "${CMAKE_CURRENT_SOURCE_DIR}/launcher_assets/img/boxart.tga"
     APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/psxrecomp.ico"
     GEN_MARKER "generated/SLES_031.81_dispatch.c"
-    GEN_FULL_GLOB "generated/SLES_031.81_full_*.c"
+    GEN_FULL_GLOB "${_TJ_FULL_GLOB}"
     # Loads come from the extracted files (plugins/tomjerry_disc_files.c):
     # the CD speed-ups are not needed, and Fast Loading would also speed the
     # game up while the music streams.
@@ -70,6 +82,14 @@ foreach(_PSX_RUNTIME_CONFIG game.toml game_options.toml)
     endif()
 endforeach()
 
+if(TJ_PORT)
+    target_sources(psx-runtime PRIVATE
+        "${_TJ_PORT_DIR}/port_fns.c"
+        "${PSXRECOMP_ROOT}/runtime/src/psx_port.c")
+    target_compile_definitions(psx-runtime PRIVATE PSX_PORT=1)
+    target_include_directories(psx-runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/generated")
+endif()
+
 # Game-owned trusted plugin: widescreen mod for Tom and Jerry.
 target_sources(psx-runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/mod_tomjerry_widescreen.c"
@@ -85,8 +105,16 @@ target_sources(psx-runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_over.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_buttons.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_kennel.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_quick.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_ready.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_watch.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_emote.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_outside.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_wide.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_show.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_memory.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_60fps.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_online.c")
+file(GLOB _TJ_PLUGINS "${CMAKE_CURRENT_SOURCE_DIR}/plugins/*.c")
+set_source_files_properties(${_TJ_PLUGINS} PROPERTIES
+    COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/plugins/tomjerry_fast.h")

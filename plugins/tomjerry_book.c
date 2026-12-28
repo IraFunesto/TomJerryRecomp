@@ -496,7 +496,9 @@ static int book_pad(struct CPUState* cpu, uint32_t address) {
 }
 
 /* the page's name is being written: also how to get to the other levels, between
- * the page's own SELECT and BACK */
+ * the page's own SELECT and BACK; after a won level the game has its SAVE there,
+ * so the line goes under the name */
+#define V_AFTER_LEVEL 0x80032636u
 #define FN_TEXT       0x8004776Cu
 #define NAME_RETURN   0x8004A96Cu
 static int book_text(struct CPUState* cpu, uint32_t address) {
@@ -504,7 +506,8 @@ static int book_text(struct CPUState* cpu, uint32_t address) {
     static int s_hint;               /* our own line comes through here too */
     if (s_hint || !s_active || !s_nown || cpu->gpr[31] != NAME_RETURN) return 0;
     tj_busy(&s_hint, 1, 0);
-    const int ok = tj_book_hint(cpu, s_base + get16(V_PAGE) > s_top, 280, 41);
+    const int after = get16(V_AFTER_LEVEL) != 0;
+    const int ok = tj_book_hint(cpu, s_base + get16(V_PAGE) > s_top, after ? 248 : 280, after ? 450 : 41);
     s_hint = 0;
     return !ok;
 }

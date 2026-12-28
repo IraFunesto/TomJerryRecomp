@@ -17,8 +17,9 @@ def _texel2(tp,cl,u,v):
     w=V2[v,np.clip(bx+(u>>2),0,511)]; i=(w>>((u&3)*4))&15
     return V2[(cl>>6)&511,np.clip((cl&63)*16-512+i,0,511)]
 def rgb(c): return np.stack([(c&31)<<3,((c>>5)&31)<<3,((c>>10)&31)<<3],-1).astype(np.uint8)
+CON=os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','rooms','work','con','')      # (the things of CONGAME.BIN, cut out by rooms/conmodels.py)
 def load(name):
-    b=open(G+name.upper()+'.S3D','rb').read(); off=struct.unpack_from('<7I',b,4); V=[];F=[]
+    b=open((CON if name[:1]=='C' and name[1:].isdigit() else G)+name.upper()+'.S3D','rb').read(); off=struct.unpack_from('<7I',b,4); V=[];F=[]
     for o in off:
         if o==0 or o+8>len(b): continue
         tag=b[o:o+4]; n=struct.unpack_from('<H',b,o+4)[0]; p=o+8

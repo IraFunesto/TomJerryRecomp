@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "cpu_state.h"
+#include "gpu_render.h"
 #include "mod_plugins.h"
 #include "tomjerry_state.h"
 
@@ -95,6 +96,7 @@
 #define B_CROSS      0x4000u
 
 int tj_online_playing(void);
+void tj_rooms_choose(int fine);
 int psx_modrb_resimulating(void);
 
 /* the labels, in the game's languages after English */
@@ -125,6 +127,7 @@ static const char* const s_labels[][7] = {
     { "Antialiasing", "Anticrénelage", "Kantenglättung", "Antialiasing", "Antialiasing", "Antialiasing", "Kantudjævning" },
     { "On", "Oui", "Ein", "Sí", "Sì", "Aan", "Til" },
     { "Off", "Non", "Aus", "No", "No", "Uit", "Fra" },
+    { "Restart the level", "Recommencer le niveau", "Level neu starten", "Reiniciar el nivel", "Riavvia il livello", "Level herstarten", "Genstart banen" },
     { "Restart the game now", "Redémarrer le jeu", "Spiel jetzt neu starten", "Reiniciar el juego", "Riavvia il gioco adesso", "Spel nu herstarten", "Genstart spillet nu" },
     { "from the next start", "au prochain démarrage", "ab dem nächsten Start", "desde el próximo inicio", "dal prossimo avvio", "vanaf de volgende start", "fra næste start" },
     { "Track", "Morceau", "Titel", "Tema", "Brano", "Nummer", "Nummer" },
@@ -143,6 +146,10 @@ static const char* const s_italian[][2] = {
     { "Textures", "Texture" },
     { "Power-up message", "Scritta potenziamenti" },
     { "Health as a number", "Vita in percentuale" },
+    { "Throwing", "Lancio oggetti" },
+    { "Putting traps down", "Trappole a terra" },
+    { "Take, then X", "Con X" },
+    { "One button", "Subito" },
     { "Bar only", "Solo barra" },
     { "Button icons", "Icone dei tasti" },
     { "Automatic", "Automatiche" },
@@ -154,6 +161,9 @@ static const char* const s_italian[][2] = {
     { "Stands still", "Ferma" },
     { "High definition", "Alta definizione" },
     { "Original textures", "Originali" },
+    { "House and objects", "Casa e oggetti" },
+    { "New graphics", "Grafica nuova" },
+    { "Original graphics", "Grafica originale" },
     { "60 fps", "60 fps" },
     { "Italian text fix", "Correzione testi italiani" },
     { "Instant loading", "Caricamenti istantanei" },
@@ -164,7 +174,7 @@ static const char* const s_italian[][2] = {
     { "Random weapons", "Armi a caso" },
     { "Native 3D renderer", "Renderer 3D nativo" },
     { "D-pad movement", "Movimento con la croce" },
-    { "No PS1 memory limit", "Senza il limite di memoria PS1" },
+    { "No PS1 memory limit", "Memoria oltre la PS1" },
     { "Online play", "Gioco online" },
     { "All levels open", "Tutti i livelli aperti" },
     { "No end credits", "Senza titoli di coda" },
@@ -174,7 +184,7 @@ static const char* const s_italian[][2] = {
     { "HUD size", "Grandezza dell'HUD" },
     { "HUD place", "Posto dell'HUD" },
     { "Always in the picture", "Sempre nell'immagine" },
-    { "In the black, if any", "Nel nero, se c'è" },
+    { "In the black, if any", "Nel nero" },
     { "Frame rate", "Velocità" },
     { "VSync on high-refresh monitors", "VSync sui monitor veloci" },
     { "In Jerry's place", "Al posto di Jerry" },
@@ -227,6 +237,7 @@ void tj_game_letters(char* out, size_t cap, const char* in) {
             for (int i = 0; i < more && s[1]; ++i) ++s;
         }
         if ((c >= 'a' && c <= 'z') || (c >= 0xE0u && c <= 0xFEu)) c -= 32u;
+        c = c == 0xC0u ? 0xC1u : c == 0xC8u ? 0xC9u : c;      /* (one accent a letter: the grave ones are not in the match's letters) */
         if (c >= 0xC0u && c < 0xE0u) { if (!memchr(k_own, (int)c, sizeof k_own)) c = (uint8_t)k_plain[c - 0xC0u]; }
         else if (c == ':') c = '-';
         else if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')) c = ' ';
@@ -393,6 +404,7 @@ static int sound(struct CPUState* cpu, uint32_t fn, uint32_t id) {
 void gpu_write_gp0(uint32_t val);
 #define XY(x, y) ((uint32_t)(uint16_t)(int16_t)(y) << 16 | (uint16_t)(int16_t)(x))
 uint32_t tj_letter_picture(int c) {
+    c = c == 0xC0 ? 0xC1 : c == 0xC8 ? 0xC9 : c;
     if (c >= 150 && c < 253) {               /* ... each sets the picture's number */
         const uint32_t at = psx_mod_read_word(P_ACCENTS + 4u * (uint32_t)(c - 150));
         uint32_t op = psx_mod_read_word(at);
@@ -421,6 +433,50 @@ void tj_letters(const char* text, int x, int y, int w, int h, uint32_t top, uint
 static void local_text(const char* text, int x, int y, int w, int h, uint32_t colour) {
     tj_letters(text, x, y, w, h, psx_mod_read_word(colour) & 0xFFFFFFu, psx_mod_read_word(P_SHADE) & 0xFFFFFFu);
 }
+/* The pause's window is made for 4:3, x 50 to 470. On a wider picture a page of ours
+ * has a wider one: so much more at each side. Only this PC's picture. */
+static int s_shape;                              /* the margin when the pause began */
+static int wider(void) {
+    /* only Vulkan puts the wide sides back with the rest (pause_ready): else up to them */
+    const int m = psx_mod_widescreen_own_x_margin() - 12, most = gr_backend() == GR_BACKEND_VULKAN ? 120 : 40;
+    return m < 0 ? 0 : m > most ? most : m;
+}
+/* The window is ten rectangles one in the other, each a bit darker (0x80060238): their
+ * parts that the wider one has more, so that it looks the same. */
+static void wider_window(void) {
+    const int e = wider(), hidden = psx_mod_read_word(P_HIDDEN) == 1u;
+    if (!e) return;
+    gpu_write_gp0(0xE1000040u);                    /* what is there less the colour */
+    for (int k = 0; k < 10; ++k) {
+        const int l = 50 + k, r = 470 - k, y0 = (hidden ? 20 : 35) + k, y1 = (hidden ? 230 : 207) - k;
+        for (int side = 0; side < 2; ++side) {
+            const int x0 = side ? r : l - e, x1 = side ? r + e : l;
+            const uint32_t q[5] = { 0x2A0C0C0Cu, XY(x0, y0), XY(x1, y0), XY(x0, y1), XY(x1, y1) };
+            for (int j = 0; j < 5; ++j) gpu_write_gp0(q[j]);
+        }
+    }
+}
+/* a page of the pause: every letter and space as wide, all lines the same if they
+ * can (drawn from here: the game's drawer has a space of 16 whatever the letters) */
+static void pause_page(int y, int rows) {
+    const int x0 = 64 - wider(), x1 = 450 + wider(), most = x1 - x0;
+    char label[96], value[96];
+    int w = 14;
+    page_scroll(rows);
+    for (int i = 0; i < page_rows(); ++i) {
+        page_row(i, label, value, sizeof label);
+        const int n = (int)strlen(label) + (int)strlen(value) + (value[0] ? 2 : 0);
+        if (n * w > most) w = most / n;
+    }
+    if (w < 10) w = 10;
+    for (int i = s_top; i < page_rows() && i < s_top + rows; ++i, y += 15) {
+        page_row(i, label, value, sizeof label);
+        const int b = (int)strlen(value), n = (int)strlen(label) + b + (b ? 2 : 0), fit = n * w > most ? most / n : w;
+        const uint32_t colour = P_COLOUR + (i == s_sel ? 4u : 0u);
+        local_text(label, x0, y, fit, 15, colour);
+        local_text(value, x1 - b * fit, y, fit, 15, colour);
+    }
+}
 /* a page: rows lines from y on, step apart, between the columns x0 and x1 */
 static int page_draw(struct CPUState* cpu, uint32_t fn, int x0, int x1, int y, int step, int rows, int w, int h) {
     const int menu = fn == FN_TEXT;
@@ -431,11 +487,6 @@ static int page_draw(struct CPUState* cpu, uint32_t fn, int x0, int x1, int y, i
         page_row(i, label, value, sizeof label);
         const int a = (int)strlen(label), b = (int)strlen(value), n = a + b + (b ? 2 : 0), fit = n * w > x1 - x0 ? (x1 - x0) / n : w;
         const uint32_t on = i == s_sel, a5 = menu ? 0u : P_COLOUR + 4u * on, a6 = menu ? on : buffer;
-        if (s_local) {
-            local_text(label, x0, y, fit, h, a5);
-            local_text(value, x1 - b * fit, y, fit, h, a5);
-            continue;
-        }
         if (!text_at(cpu, fn, label, x0, y, fit, h, a5, a6, 0)) return 0;
         if (!text_at(cpu, fn, value, x1 - b * fit, y, fit, h, a5, a6, 0)) return 0;
     }
@@ -466,6 +517,13 @@ static int game_sound(struct CPUState* cpu, int stereo, int sfx, int music, int 
            tj_call(cpu, FN_MUSIC_VOL, &m, 1) && tj_call(cpu, FN_TRACK_VOL, t, 2);
 }
 static void mine_apply(void) {
+    /* While the PCs connect they go on unevenly, the slower ones waited for, and the music with
+     * them: nothing is heard until the wait is over (its window is on the screen) */
+    TjReady wait;
+    static int silent;
+    const int start = tj_start_shown(&wait);
+    if (start != silent) { silent = start; printf("TOMJERRY SOUND: %s\n", start ? "off while the PCs connect" : "on again"); fflush(stdout); }
+    if (start) { psx_mod_sound_mix(0, 0, 0); return; }
     if (tj_online_playing()) s_own_sound = 1;
     if (!s_own_sound) {
         /* not before the menu: the memory is empty and all would be 0 */
@@ -496,7 +554,7 @@ static int list_filter(struct CPUState* cpu, uint32_t address) {
         s_own_sound = 0;
     }
     cpu->gpr[2] = 0;
-    if (s_page != CLOSED && !s_pause) {
+    if (s_page != CLOSED && !s_pause && !s_local) {
         const int rows = s_page ? 7 : 6;
         page_title(t, sizeof t, rows);
         int w = (int)strlen(t) * 18 > 430 ? 430 / (int)strlen(t) : 18;
@@ -511,7 +569,7 @@ static int list_filter(struct CPUState* cpu, uint32_t address) {
         return 1;
     }
     const uint32_t texts = psx_mod_read_word(ITEM_TEXTS);
-    const int sel = (int16_t)psx_mod_read_half(OPTIONS_LINE), online = tj_online_playing();
+    const int sel = (int16_t)psx_mod_read_half(OPTIONS_LINE);
     for (int i = 0; i < 6; ++i) {
         const int own = i == 2 || i > 3;
         if (own) game_letters(t, sizeof t, say(s_tab[i > 3 ? i - 3 : 0]));
@@ -521,14 +579,14 @@ static int list_filter(struct CPUState* cpu, uint32_t address) {
             t[sizeof t - 1] = 0;
         }
         const int n = (int)strlen(t), w = n * 26 > 430 ? 430 / n : 26;     /* no wider than what the menu repaints */
-        if (!text_at(cpu, FN_TEXT, t, 320, 72 + 31 * i, w, 28, own && online, i == sel, 1)) return 1;
+        if (!text_at(cpu, FN_TEXT, t, 320, 72 + 31 * i, w, 28, 0, i == sel, 1)) return 1;
     }
     return 1;
 }
 static int action_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     if ((cpu->gpr[31] | 0x80000000u) != RA_ACTION) return 0;
-    if (s_page != CLOSED && !s_pause) {
+    if (s_page != CLOSED && !s_pause && !s_local) {
         if (!sound(cpu, FN_SOUND, (uint32_t)page_input())) return 1;
         psx_mod_write_word(DEMO_IN, 1800u);
         cpu->gpr[2] = cpu->gpr[5];                 /* the same page */
@@ -536,18 +594,18 @@ static int action_filter(struct CPUState* cpu, uint32_t address) {
     }
     const int sel = (int16_t)psx_mod_read_half(OPTIONS_LINE);
     if ((sel != 2 && sel < 4) || (cpu->gpr[4] & 0xFFFFu) != B_CROSS) return 0;
-    if (!tj_online_playing()) {
-        s_local = 0;
-        page_open(sel == 2 ? 0 : sel - 3, 0);
-        if (!sound(cpu, FN_SOUND, 5u)) return 1;
-    }
+    /* with other PCs it is of the one that pressed alone, as in the pause: the menu
+     * goes on under it, the same on all, and the page is laid over the picture */
+    if (!tj_online_playing()) { s_local = 0; page_open(sel == 2 ? 0 : sel - 3, 0); }
+    else if (tj_online_own_pressed(B_CROSS)) { s_local = 1; page_open(sel == 2 ? 0 : sel - 3, 0); }
+    if (!sound(cpu, FN_SOUND, 5u)) return 1;
     cpu->gpr[2] = cpu->gpr[5];
     return 1;
 }
 static int move_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     if ((cpu->gpr[31] | 0x80000000u) != RA_MOVE) return 0;
-    if (s_page != CLOSED && !s_pause) { cpu->gpr[2] = cpu->gpr[5]; return 1; }
+    if (s_page != CLOSED && !s_pause && !s_local) { cpu->gpr[2] = cpu->gpr[5]; return 1; }
     cpu->gpr[7] = 5u;
     return 0;
 }
@@ -561,21 +619,42 @@ static int move_filter(struct CPUState* cpu, uint32_t address) {
 #define FN_PAUSED 0x8005EB78u        /* (pad): the whole pause */
 #define VIBRATION 4u
 #define P_WHO     168u               /* in its frame */
-enum { OWN_NONE, OWN_MUSIC, OWN_SETTINGS };
+enum { OWN_NONE, OWN_MUSIC, OWN_SETTINGS, OWN_RESTART };
+/* what CONTINUE does when Tom has lost: the match ends, and the same level begins */
+#define LOOP_END   0x800653B4u
+#define PLAY_AGAIN 0x800653A4u
+#define PAUSE_ON   0x8006A69Cu
+#define FN_DISPLAY 0x80021EC0u       /* (0): nothing on the screen */
 static struct { int32_t line; } s_own;   /* the chosen one of ours; the same on every PC */
 static int paused_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     s_who = (int)(cpu->gpr[4] & 1u);
+    s_shape = psx_mod_widescreen_own_x_margin();
     if (s_who && g_tj_pauser >= 2) s_who = g_tj_pauser;
     s_head[0] = 0;
     s_own.line = OWN_NONE;
     if (s_pause) page_close();
     return 0;
 }
+static void head_text(const char* t, int hidden) {
+    const int n = (int)strlen(t), w = n * 15 > 380 ? 380 / n : 15;
+    local_text(t, 260 - n * w / 2, hidden ? 35 : 50, w, 20, P_COLOUR);
+}
+static void page_head(int hidden, int rows) {
+    char t[96];
+    page_title(t, sizeof t, rows);
+    head_text(t, hidden);
+}
 /* this PC's own page over the game's lines, once they are drawn */
-static int local_draw(struct CPUState* cpu, uint32_t address) {
-    (void)address;
-    if (!tj_online_playing() || (cpu->gpr[31] | 0x80000000u) != RA_P_NEXT) return 0;
+static void local_lines(void) {
+    const int hidden = psx_mod_read_word(P_HIDDEN) == 1u, rows = hidden ? 9 : 8;
+    if (!tj_online_playing()) {
+        if (s_page == CLOSED || !s_pause) return;
+        wider_window();
+        page_head(hidden, rows);
+        pause_page(hidden ? 60 : 80, rows);
+        return;
+    }
     const int other = s_who != tj_online_slot();
     if (!other && (!s_local || s_page == CLOSED)) {  /* the lines are there: this PC's values */
         const int y0 = psx_mod_read_word(P_HIDDEN) == 1u ? 60 : 80;
@@ -588,25 +667,43 @@ static int local_draw(struct CPUState* cpu, uint32_t address) {
             }
             local_text(v, 350, y0 + 15 * (i + 1), 15, 15, P_COLOUR);
         }
-        return 0;
+        return;
     }
     s_drawn = s_now;
-    const uint32_t still[4] = { 0x80000000u, XY(64, 268), XY(64, 28), XY(384, 190) };
+    const uint32_t still[4] = { 0x80000000u, XY(0, 258), XY(0, 18), XY(512, 214) };
     for (int i = 0; i < 4; ++i) gpu_write_gp0(still[i]);
-    const int hidden = psx_mod_read_word(P_HIDDEN) == 1u, rows = hidden ? 9 : 8;
+    if (!other) {
+        wider_window();
+        page_head(hidden, rows);
+        pause_page(hidden ? 60 : 80, rows);
+        return;
+    }
     char t[96];
-    if (other) {                                   /* the player's name in the character's place */
-        snprintf(t, sizeof t, "%s", s_head);
-        char* last = strrchr(t, ' ');
-        if (last) tj_online_name(s_who, last + 1, 16u);
-    } else page_title(t, sizeof t, rows);
-    int w = 15;
-    if (!t[0]) return 0;
-    if ((int)strlen(t) * w > 380) w = 380 / (int)strlen(t);
-    local_text(t, 256 - (int)strlen(t) * w / 2, hidden ? 35 : 50, w, 20, P_COLOUR);
-    if (other) return 0;
-    (void)page_draw(cpu, FN_P_TEXT, 75, 430, hidden ? 60 : 80, 15, rows, 12, 15);
+    /* the player's name in the character's place */
+    snprintf(t, sizeof t, "%s", s_head);
+    char* last = strrchr(t, ' ');
+    if (last) tj_online_name(s_who, last + 1, 16u);
+    head_text(t, hidden);
+}
+static void lines_done(void) { local_lines(); psx_mod_hold_picture(0); }
+/* The graphics chip is still walking the lines when the game goes on. */
+static int local_draw(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    if ((cpu->gpr[31] | 0x80000000u) != RA_P_NEXT) return 0;
+    if (!psx_mod_after_list(lines_done)) lines_done();
     return 0;
+}
+int tj_local_page(TjLocalPage* o) {
+    if (!s_local || s_page == CLOSED || s_pause) return 0;
+    if (tj_match_loaded()) { page_close(); return 0; }
+    s_drawn = s_now;
+    memset(o, 0, sizeof *o);
+    page_scroll(10);
+    page_title(o->title, sizeof o->title, 10);
+    for (int i = s_top; i < page_rows() && o->rows < 10; ++i, ++o->rows)
+        page_row(i, o->label[o->rows], o->value[o->rows], sizeof o->label[0]);
+    o->sel = s_sel - s_top;
+    return 1;
 }
 /* the own pad's buttons, on their way to the others (tomjerry_online.c) */
 void tj_settings_pad(PSXModPad* mine) {
@@ -640,7 +737,7 @@ static int window_filter(struct CPUState* cpu, uint32_t address) {
         return 0;
     }
     if (ra != RA_WINDOW) return 0;
-    const uint32_t more = psx_mod_read_word(P_HIDDEN) == 1u ? 20u : 27u, a = cpu->gpr[4];
+    const uint32_t more = psx_mod_read_word(P_HIDDEN) == 1u ? 35u : 42u, a = cpu->gpr[4];
     psx_mod_write_half(a + 18u, (uint16_t)(psx_mod_read_half(a + 18u) + more));
     psx_mod_write_half(a + 22u, (uint16_t)(psx_mod_read_half(a + 22u) + more));
     return 0;
@@ -649,7 +746,7 @@ static int pause_begin(struct CPUState* cpu, uint32_t address) {
     (void)address;
     if ((cpu->gpr[31] | 0x80000000u) != RA_P_BEGIN) return 0;
     const uint32_t last = psx_mod_read_word(P_HIDDEN) == 1u ? 7u : 4u;
-    const int who = (int)(psx_mod_read_word(cpu->gpr[29] + P_WHO) & 1u), own_last = OWN_SETTINGS;
+    const int who = (int)(psx_mod_read_word(cpu->gpr[29] + P_WHO) & 1u), own_last = OWN_RESTART;
     const uint32_t e = psx_mod_read_word(EDGES + 4u * (uint32_t)who) & 0xFFFFu;
     int id = 0, *line = &s_own.line;
     if ((psx_mod_read_word(EDGES) | psx_mod_read_word(EDGES + 4u)) & B_START) { if (s_pause) page_close(); return 0; }
@@ -659,6 +756,14 @@ static int pause_begin(struct CPUState* cpu, uint32_t address) {
     else if (*line == OWN_SETTINGS && e & B_CROSS) {
         if (!tj_online_playing()) { s_local = 0; page_open(LIST, 1); }
         else if (s_who == tj_online_slot() && !psx_modrb_resimulating()) { s_local = 1; page_open(LIST, 1); }
+        id = 5;
+    }
+    else if (*line == OWN_RESTART && e & B_CROSS) {
+        static const uint32_t none[1] = {0};
+        psx_mod_write_word(PAUSE_ON, 0u);
+        psx_mod_write_word(LOOP_END, 1u);
+        psx_mod_write_word(PLAY_AGAIN, 1u);
+        if (!tj_call(cpu, FN_DISPLAY, none, 1)) return 1;
         id = 5;
     }
     else if (*line == OWN_MUSIC && e & (B_LEFT | B_RIGHT | B_CROSS)) {
@@ -679,7 +784,9 @@ static int pause_begin(struct CPUState* cpu, uint32_t address) {
 }
 /* The game writes the lines over a still picture of the match and puts back
  * only the column of the values, from the copy of the picture it keeps under it
- * (240 lines lower): the whole window here, for ours are wider. */
+ * (240 lines lower): here all of it across, with the wide sides, for ours are wider. The page shown is
+ * the one painted: until the lines are back (lines_done) the screen keeps the
+ * last picture, or now and then one without them flashed by. */
 static int pause_ready(struct CPUState* cpu, uint32_t address) {
     (void)address;
     static int s_in;
@@ -688,10 +795,19 @@ static int pause_ready(struct CPUState* cpu, uint32_t address) {
     const int ok = tj_call(cpu, FN_P_READY, NULL, 0);
     s_in = 0;
     if (!ok) return 1;
+    psx_mod_hold_picture(1);
+    /* with another shape of the window the picture kept has no sides any more: what was
+     * written there would stay */
+    const int m = psx_mod_widescreen_own_x_margin() + 2;
+    for (int side = 0; m != s_shape + 2 && gr_backend() == GR_BACKEND_VULKAN && side < 2; ++side) {
+        const int x0 = side ? 512 : -m, x1 = side ? 512 + m : 0;
+        const uint32_t q[5] = { 0x28000000u, XY(x0, 18), XY(x1, 18), XY(x0, 232), XY(x1, 232) };
+        for (int j = 0; j < 5; ++j) gpu_write_gp0(q[j]);
+    }
     cpu->gpr[29] -= 16u;
-    const uint32_t at = cpu->gpr[29] + 8u, a[3] = { at, 64u, 28u };
-    psx_mod_write_word(at, (240u + 28u) << 16 | 64u);
-    psx_mod_write_word(at + 4u, 190u << 16 | 384u);
+    const uint32_t at = cpu->gpr[29] + 8u, a[3] = { at, 0u, 18u };
+    psx_mod_write_word(at, (240u + 18u) << 16);
+    psx_mod_write_word(at + 4u, 214u << 16 | 512u);
     if (!tj_call(cpu, FN_MOVE_IMAGE, a, 3)) return 1;
     cpu->gpr[29] += 16u;
     return 1;
@@ -704,19 +820,10 @@ static int pause_text(struct CPUState* cpu, uint32_t address) {
     if (ra == RA_P_HEAD || ra == RA_P_HEAD2) {
         for (uint32_t k = 0; k < sizeof s_head; ++k) if (!(s_head[k] = (char)psx_mod_read_byte(cpu->gpr[4] + k))) break;
         s_head[sizeof s_head - 1] = 0;
-        if (s_page == CLOSED || s_local) return 0;
-        char t[48];                                 /* the game's own buffer has 56 */
-        page_title(t, sizeof t, hidden ? 9 : 8);
-        const uint32_t n = (uint32_t)strlen(t);
-        for (uint32_t i = 0; i <= n; ++i) psx_mod_write_byte(cpu->gpr[4] + i, (uint8_t)t[i]);
-        if (n * 15u > 380u) cpu->gpr[7] = 380u / n;
-        return 0;
+        return s_page != CLOSED && s_pause && !s_local;      /* ours: local_lines */
     }
     if (ra < RA_P_ROW) return 0;
-    if (s_page != CLOSED && s_pause && !s_local) {
-        if (row && !cpu->gpr[16]) (void)page_draw(cpu, FN_P_TEXT, 75, 430, y, 15, hidden ? 9 : 8, 12, 15);
-        return 1;
-    }
+    if (s_page != CLOSED && s_pause && !s_local) return 1;
     if (tj_online_playing() && (ra == RA_P_STEREO || ra == RA_P_SFX || ra == RA_P_MUSIC || ra == RA_P_VIBRA)) return 1;   /* local_draw */
     if (row && !cpu->gpr[16]) {
         char t[96], v[96];
@@ -732,6 +839,9 @@ static int pause_text(struct CPUState* cpu, uint32_t address) {
         colour = P_COLOUR + (s_own.line == OWN_SETTINGS ? 4u : 0u);
         game_letters(t, sizeof t, say("Settings"));
         if (!text_at(cpu, FN_P_TEXT, t, 75, at + 15, 12, 15, colour, buffer, 0)) return 1;
+        colour = P_COLOUR + (s_own.line == OWN_RESTART ? 4u : 0u);
+        game_letters(t, sizeof t, say("Restart the level"));
+        if (!text_at(cpu, FN_P_TEXT, t, 75, at + 30, 12, 15, colour, buffer, 0)) return 1;
     }
     if (row && s_own.line) psx_mod_write_word(cpu->gpr[29] + 20u, P_COLOUR);
     return 0;
@@ -786,6 +896,46 @@ static int panel_filter(struct CPUState* cpu, uint32_t address) {
     return 0;
 }
 
+/* The stars round the chosen line are drawn over the pages' picture, and only the five
+ * pieces of the panel are painted again: a star on Tom's hand, or on the frame, stayed
+ * there for good. Those that are not all on the pieces are not drawn. (The page's hints
+ * are written just after the stars' packets are made, and before they are drawn.) */
+#define PIECES     0x80050EB8u       /* 5 a page, four corners each: x, y in words */
+#define STARS      0x800707D0u       /* 65 packets of 92 bytes, twice */
+#define STAR_COUNT 65
+#define DRAW_PAGE  0x80051514u
+#define RA_HINT    0x8004978Cu       /* the first hint, on the pages with the panel */
+static int on_pieces(const int32_t p[5][8], int x, int y) {
+    for (int i = 0; i < 5; ++i) for (int t = 0; t < 2; ++t) {
+        const int32_t *a = p[i] + 2 * t, *b = a + 2, *c = a + 4;
+        const int32_t u = (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]), v = (c[0] - b[0]) * (y - b[1]) - (c[1] - b[1]) * (x - b[0]),
+                      w = (a[0] - c[0]) * (y - c[1]) - (a[1] - c[1]) * (x - c[0]);
+        if ((u >= 0 && v >= 0 && w >= 0) || (u <= 0 && v <= 0 && w <= 0)) return 1;
+    }
+    return 0;
+}
+static int stars_filter(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    if (s_calling || (cpu->gpr[31] | 0x80000000u) != RA_HINT) return 0;
+    const uint32_t page = psx_mod_read_word(PANEL_PAGE), from = STARS + 5980u * (psx_mod_read_word(DRAW_PAGE) & 1u);
+    int32_t p[5][8];
+    if (page > 7u) return 0;
+    for (uint32_t i = 0; i < 40u; ++i) p[i / 8u][i % 8u] = (int32_t)psx_mod_read_word(PIECES + 160u * page + 4u * i);
+    for (uint32_t s = from; s < from + 92u * STAR_COUNT; s += 92u) {
+        int x0 = 4096, x1 = -4096, y0 = 4096, y1 = -4096, out = 0;
+        for (uint32_t k = 8u; k < 40u; k += 8u) {
+            const int x = (int16_t)psx_mod_read_half(s + k), y = (int16_t)psx_mod_read_half(s + k + 2u);
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+        }
+        for (int i = 0; i < 49 && !out; ++i) out = !on_pieces(p, x0 - 1 + (x1 - x0 + 2) * (i % 7) / 6, y0 - 1 + (y1 - y0 + 2) * (i / 7) / 6);
+        for (uint32_t k = 8u; out && k < 40u; k += 8u) psx_mod_write_word(s + k, 0);     /* no size; made anew each picture */
+    }
+    return 0;
+}
+
 static void settings_vblank(void) {
     ++s_now;
     if (s_now % 16u == 0u) {
@@ -793,6 +943,7 @@ static void settings_vblank(void) {
         static int s_hd = 1;
         const int hd = !psx_mod_option_value("tomjerry.widescreen", "widescreen", "textures", textures, sizeof textures) || strcmp(textures, "original");
         if (hd != s_hd) psx_mod_set_hd_textures(NULL, s_hd = hd);
+        tj_rooms_choose(!psx_mod_option_value("tomjerry.widescreen", "widescreen", "rooms", textures, sizeof textures) || strcmp(textures, "original"));
     }
     mine_apply();
     shake_pads();
@@ -802,9 +953,14 @@ static void settings_vblank(void) {
     if (psx_mod_read_half(SCREEN_Y) != 24u) psx_mod_write_half(SCREEN_Y, 24u);   /* the game's own start */
     /* the main menu's panel is painted again in five pieces; between two of them
      * (by 240, 312) a slit stayed, with what was there, and sparks under Tom's hand */
-    if (psx_mod_read_word(0x80050EE0u) == 245u && psx_mod_read_word(0x80050EE4u) == 75u) psx_mod_write_word(0x80050EE4u, 68u);
+    if (psx_mod_read_word(0x80050EE4u) == 75u && psx_mod_read_word(0x80050EE0u) - 245u <= 3u) psx_mod_write_word(0x80050EE4u, 68u);
     for (uint32_t at = 0x80050F00u; at <= 0x80050F10u; at += 16u)
         if (psx_mod_read_word(at) == 240u && psx_mod_read_word(at + 4u) - 310u <= 80u) psx_mod_write_word(at, 246u);
+    /* and between the first and the second, a hair wide */
+    if (psx_mod_read_word(0x80050EE0u) == 245u && psx_mod_read_word(0x80050EF0u) == 240u) {
+        psx_mod_write_word(0x80050EE0u, 248u);
+        psx_mod_write_word(0x80050EF0u, 243u);
+    }
     /* the options': over Tom's ear, between the third and the fifth */
     static const uint32_t k_ear[][3] = { { 0x80051178u, 310u, 285u }, { 0x80051188u, 310u, 291u }, { 0x8005118Cu, 286u, 272u } };
     if (psx_mod_read_word(k_ear[0][0]) == k_ear[0][1] && psx_mod_read_word(k_ear[0][0] + 4u) == 260u && psx_mod_read_word(k_ear[2][0]) == k_ear[2][1])
@@ -816,9 +972,11 @@ static void settings_activate(void) { psx_mod_set_settings_translator(translate)
 PSX_MOD_CONSTRUCTOR(psx_register_tomjerry_settings_plugin) {
     (void)psx_mod_register_activation_plugin("tomjerry.settings", settings_activate);
     psx_mod_option_live("tomjerry.widescreen", "widescreen", "textures");
+    psx_mod_option_live("tomjerry.widescreen", "widescreen", "rooms");
     (void)psx_mod_register_vblank_plugin("tomjerry.settings", settings_vblank);
     (void)psx_mod_register_function_filter_plugin("tomjerry.settings", 0x8004DEF0u, shake_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.settings", FN_PANEL, panel_filter);
+    (void)psx_mod_register_function_filter_plugin("tomjerry.settings", FN_TEXT, stars_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.settings", FN_LIST, list_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.settings", FN_ACTION, action_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.settings", FN_MOVE, move_filter);

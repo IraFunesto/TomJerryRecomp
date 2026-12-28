@@ -273,7 +273,7 @@ static void disc_folder(const char* folder) {
     {   /* the high-definition textures, if made (tools/hd) */
         char hd[1100];
         snprintf(hd, sizeof hd, "%s/HD", folder);
-        psx_mod_set_hd_textures(hd, 1);
+        psx_mod_set_hd_textures(getenv("TJ_HD_DIR") ? getenv("TJ_HD_DIR") : hd, 1);      /* a test's own pack */
     }
 }
 
@@ -1135,7 +1135,8 @@ static int make_actor_filter(struct CPUState* cpu, uint32_t address) {
 }
 
 static int both_made_filter(struct CPUState* cpu, uint32_t address) {
-    (void)cpu; (void)address;
+    (void)address;
+    if (tj_ready_wait(cpu)) return 1;
     for (int i = 0; i < 2; ++i) {
         if (s_start_at[i] < 0) continue;
         const uint32_t actor = i ? ACTOR_TOM : ACTOR_JERRY;

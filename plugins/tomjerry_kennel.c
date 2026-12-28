@@ -53,6 +53,7 @@
 #define WAS         (ROOM + 32u)
 #define STARRED     (ROOM + 48u)     /* a byte each: it is in the place of a trap (its stars were shown, or not) */
 #define BELL        (ROOM + 52u)     /* who rang for the dog, from 1 */
+#define KEPT        (ROOM + 56u)     /* 4 of 4 bytes: a room + 1, what its kennel was like, who had set it */
 #define MODELS      (ROOM + 256u)
 #define MODEL_BYTES 2560u
 #define NECKS       6
@@ -208,7 +209,8 @@ static uint32_t kennel_in(uint32_t room) {
     for (uint32_t o = rw(room + 816u); o >= 0x80000000u && n < 200; o = rw(o + 212u), ++n) if (rb(o + 237u) == KENNEL) return o;
     return 0;
 }
-static int ours(uint32_t k) { const uint32_t h = rw(k + 264u); return rw(k + 220u) == ROOM && h >= 0x80100000u && h < 0x80800000u && rw(h + 264u) == k && rb(h + 237u) == PASSES; }
+/* (a new one may lie exactly where the old one was, with its old words: its state is 0) */
+static int ours(uint32_t k) { const uint32_t h = rw(k + 264u); return rb(k + 236u) >= 6u && rw(k + 220u) == ROOM && h >= 0x80100000u && h < 0x80800000u && rw(h + 264u) == k && rb(h + 237u) == PASSES; }
 /* in front of the door? (more: or so near to that place) */
 static int before(uint32_t k, uint32_t a, int wide, int more) {
     const double t = rs(k + 26u) * (3.14159265358979 / 2048.0), dx = rs(a) - rs(k), dz = rs(a + 4u) - rs(k + 4u);
@@ -291,6 +293,28 @@ static void show_stars(void) {
     }
 }
 
+/* When the last player leaves a room the game throws it away, and notes only what
+ * its own traps were like (0x8004FF28): the kennel was found not set again. So here
+ * too, for as long as the game remembers its own (tj_kennel_forget). */
+static uint32_t kept_of(uint32_t room, int add) {
+    const uint32_t id = (rb(room + 831u) + 1u) & 255u;
+    uint32_t none = 0;
+    for (uint32_t e = KEPT; e < KEPT + 16u; e += 4u) {
+        if (rb(e) == id) return e;
+        if (!rb(e) && !none) none = e;
+    }
+    if (add && none) psx_mod_write_byte(none, (uint8_t)id);
+    return add ? none : 0u;
+}
+static void keep(uint32_t k) {
+    const uint32_t e = kept_of(rw(k + 216u), 1), state = rb(k + 236u);
+    if (!e) return;
+    psx_mod_write_byte(e + 1u, state == 7u || state == 8u ? 8u : 6u);
+    psx_mod_write_byte(e + 2u, (uint8_t)rb(k + 246u));
+}
+void tj_kennel_forget(void) {
+    if (tj_big_memory()) for (uint32_t e = KEPT; e < KEPT + 16u; e += 4u) psx_mod_write_word(e, 0);
+}
 /* the kennel of a room just entered: a trap, with a head inside */
 static int prepare(struct CPUState* cpu, uint32_t k) {
     const uint32_t room = rw(k + 216u);
@@ -312,8 +336,191 @@ static int prepare(struct CPUState* cpu, uint32_t k) {
     psx_mod_write_word(k + 264u, h);
     psx_mod_write_word(k + 220u, ROOM);
     psx_mod_write_byte(k + 236u, 6u);
+    const uint32_t e = kept_of(room, 0);
+    if (e && rb(e + 1u) == 8u) { psx_mod_write_byte(k + 236u, 8u); psx_mod_write_byte(k + 246u, (uint8_t)rb(e + 2u)); }
     return 1;
 }
+/* ---- the traps one puts down (mousetraps, mines, banana skins, ..) ----------------
+ * The game refuses them on the floor of a doorway, and has them blink for 45 steps, not
+ * touching anybody. Here a doorway takes them too, and they work at once: only who put
+ * one down sees it blink, and is not caught nor takes it up again, however it moves,
+ * until it is off it; from then on it is a trap for that one too. So for anybody who was
+ * standing right there. And it lies where that one stands, not in the middle of the tile. (The CPU does not
+ * look for places in doorways, 0x8005CFE4: it stays so.) */
+#define PUT_BLINKS   0x800480D8u     /* (trap): the step of one just put down; then it can be touched */
+#define PUT_STEPS    45
+#define FN_PUT       0x800483A0u     /* (actor, trap): 1, it is on the floor */
+#define FN_EMPTY     0x80043160u     /* (actor): its hand, and that place among its things */
+#define PUT_CLASS    8u              /* of +232: what X puts down */
+#define DOOR_CELL    1u
+#define ITEM_CELL    4u              /* where things turn up: refused as well, one stood there and it stayed in the hand */
+#define TRAP_KINDS   0x80068120u     /* 16 bytes each: the kind of a trap of the rooms, .. */
+static struct { uint32_t trap, cell; int8_t who, left; uint8_t door, on; } s_put[8];      /* door: the flags taken off the tile meanwhile; on: a bit for each player still on it since it was put down */
+
+/* The game marks the tile of a trap, and never takes the mark off when the trap is taken
+ * up: nothing could be put there again, not even where the level had one of its own from the
+ * start. No level has marks in its file, they all come from traps: here only a trap put
+ * down that is really under one's feet counts (state 0: the level's, there to be taken). */
+#define TAKEN     0x4000u
+#define TRAPS_OF  776u                             /* room -> its traps; +180: the next */
+static int still_on(uint32_t a, uint32_t o);
+static int trap_under(uint32_t room, uint32_t cell, uint32_t a) {
+    int n = 0;
+    for (uint32_t o = rw(room + TRAPS_OF); o >= 0x80000000u && n < 64; o = rw(o + 180u), ++n)
+        if (rw(o + 264u) == cell && o != rw(a + 368u) && rb(o + 236u) && still_on(a, o)) return 1;
+    return 0;
+}
+/* A doorway again, as it was. Without the mark: the game knows a doorway at a room's edge
+ * by flags of exactly 1 (0x800423C4, 0x800426FC: may one walk out there; 0x80043C6C: the
+ * floor goes on over the brown front edge), and with it the edge was drawn across. */
+static void door_back(int i) {
+    if (!s_put[i].door) return;
+    const uint32_t f = psx_mod_read_half(s_put[i].cell) | s_put[i].door;
+    psx_mod_write_half(s_put[i].cell, (uint16_t)(s_put[i].door & DOOR_CELL ? f & ~TAKEN : f));
+    s_put[i].door = 0;
+}
+static void put_down(uint32_t a, int who) {        /* X: just before the game does it */
+    const uint32_t o = rw(a + 368u), room = rw(a + 216u);
+    if (o < 0x80000000u || (rw(o + 232u) & 0x1FFu) != PUT_CLASS || room < 0x80000000u) return;
+    const uint32_t g = rw(room);
+    if (g < 0x80000000u) return;
+    const int w = rs(g), d = rs(g + 2u), x = rs(a) + (w * 87 >> 1), z = rs(a + 4u) + (d * 87 >> 1);
+    if (x < 0 || z < 0 || x / 87 >= w || z / 87 >= d) return;
+    int i = 0;
+    for (int k = 0; k < 8; ++k) if (s_put[k].trap == o) s_put[k].trap = 0;     /* taken again before it had stopped blinking */
+    while (i < 8 && s_put[i].trap) ++i;
+    if (i == 8) return;
+    s_put[i].trap = o;
+    s_put[i].cell = g + psx_mod_read_half(g + 6u) + 8u * (uint32_t)(z / 87 * w + x / 87);
+    s_put[i].who = (int8_t)who;
+    s_put[i].left = -1;
+    s_put[i].on = 0;
+    uint32_t f = psx_mod_read_half(s_put[i].cell);
+    if (f & TAKEN && !trap_under(room, s_put[i].cell, a)) psx_mod_write_half(s_put[i].cell, (uint16_t)(f &= ~TAKEN));
+    s_put[i].door = f & TAKEN || (f & DOOR_CELL && f & 0x7Au) ? 0 : (uint8_t)(f & (DOOR_CELL | ITEM_CELL));     /* else the game refuses it */
+    if (s_put[i].door) psx_mod_write_half(s_put[i].cell, (uint16_t)(f & ~(uint32_t)s_put[i].door));
+}
+/* are the two still in touch: the corners the game's own test takes (0x80045468), and a
+ * little more, for they turn with the body */
+#define CORNERS   144u                             /* 4 of 8 bytes: x, y, z from its place */
+static int still_on(uint32_t a, uint32_t o) {
+    int lo[2][2], hi[2][2];
+    for (int k = 0; k < 2; ++k) for (uint32_t axis = 0; axis < 2u; ++axis) {
+        const uint32_t from = k ? o : a;
+        lo[k][axis] = 32767; hi[k][axis] = -32768;
+        for (uint32_t c = 0; c < 4u; ++c) {
+            const int v = rs(from + 4u * axis) + rs(from + CORNERS + 8u * c + 4u * axis);
+            if (v < lo[k][axis]) lo[k][axis] = v;
+            if (v > hi[k][axis]) hi[k][axis] = v;
+        }
+    }
+    for (int axis = 0; axis < 2; ++axis) if (lo[0][axis] > hi[1][axis] + 10 || lo[1][axis] > hi[0][axis] + 10) return 0;
+    return 1;
+}
+/* Whatever left the mark on a doorway at a room's edge (another trap taken up or gone off
+ * there, a room entered again), it is no use there and draws the brown edge across it. */
+static void ways_clear(uint32_t room) {
+    const uint32_t g = rw(room);
+    if (g < 0x80000000u) return;
+    const int w = rs(g), d = rs(g + 2u);
+    if (w < 1 || d < 1 || w > 128 || d > 128) return;
+    const uint32_t cells = g + psx_mod_read_half(g + 6u);
+    for (int z = 0; z < d; ++z)
+        for (int x = 0; x < w; x += z && z < d - 1 && w > 1 ? w - 1 : 1) {
+            const uint32_t at = cells + 8u * (uint32_t)(z * w + x), f = psx_mod_read_half(at);
+            if ((f & 0x407Fu) == (TAKEN | DOOR_CELL)) psx_mod_write_half(at, (uint16_t)(f & ~TAKEN));
+        }
+}
+static void put_step(void) {
+    /* a room entered again: the game marks the tiles of its traps (0x800510B8), doorways too */
+    for (int i = 0; i < tj_players() && i < 4; ++i) {
+        const uint32_t room = rw(tj_actor(i) + 216u);
+        int n = 0;
+        if (room >= 0x80000000u) ways_clear(room);
+        if (room >= 0x80000000u) for (uint32_t o = rw(room + TRAPS_OF); o >= 0x80000000u && n < 64; o = rw(o + 180u), ++n) {
+            const uint32_t cell = rw(o + 264u);
+            if ((rw(o + 232u) & 0x1FFu) != PUT_CLASS || cell < 0x80000000u || cell & 1u) continue;
+            const uint32_t f = psx_mod_read_half(cell);
+            if ((f & 0x407Fu) == (TAKEN | DOOR_CELL)) psx_mod_write_half(cell, (uint16_t)(f & ~TAKEN));
+        }
+    }
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t o = s_put[i].trap;
+        if (!o) continue;
+        const uint32_t a = tj_actor(s_put[i].who);
+        door_back(i);
+        const int there = rw(o + 264u) == s_put[i].cell && rb(o + 246u) == rb(a + 715u) && rw(a + 368u) != o;
+        if (s_put[i].left < 0) {
+            if (!there || rw(o + 200u) != PUT_BLINKS) { s_put[i].trap = 0; continue; }
+            psx_mod_write_byte(o + 284u, 0);        /* its next step is the last of the blinking */
+            s_put[i].left = PUT_STEPS;
+            s_put[i].on = 15u;
+        } else if (s_put[i].left > 1) --s_put[i].left;     /* 1: no more blinking, but somebody still on it */
+        if (!there) { s_put[i].trap = 0; continue; }
+        for (int j = 0; j < 4; ++j)
+            if (s_put[i].on >> j & 1 && (j >= tj_players() || tj_gone(j) || rw(tj_actor(j) + 216u) != rw(o + 216u) || !still_on(tj_actor(j), o))) s_put[i].on &= (uint8_t)~(1u << j);
+        if (!(s_put[i].on >> s_put[i].who & 1)) s_put[i].left = 1;
+        if (!s_put[i].on) s_put[i].trap = 0;
+    }
+}
+/* The puffs of smoke behind who runs fast: 8 of 36 bytes, {age, room, ..}, gone at 20. The
+ * game makes them older only while it draws the view of a character of Tom's kind (0x80063D48),
+ * so with two of Jerry's, or with that view not drawn, one stayed on the floor for good, and
+ * with two of Tom's they went twice as fast. Here one for every step, whatever is drawn. */
+#define PUFFS     0x80076D98u
+#define PUFF_AGES 20
+static uint8_t s_puff[8];
+static void puffs_step(void) {
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const int age = rs(PUFFS + 36u * i);
+        if (age <= 0) { s_puff[i] = 0; continue; }
+        s_puff[i] = (uint8_t)(s_puff[i] + 1u);
+        wh(PUFFS + 36u * i, s_puff[i] < PUFF_AGES ? s_puff[i] : 0);
+    }
+}
+/* X with a trap in the hand: as the game does it (0x80045FC0), then to its place.
+ * 0: the game did not come back */
+static int put_here(struct CPUState* cpu, uint32_t a) {
+    const uint32_t o = rw(a + 368u);
+    if (o < 0x80000000u || (rw(o + 232u) & 0x1FFu) != PUT_CLASS || rb(a + 237u) == 195u) return 1;
+    if (!call(cpu, FN_PUT, a, o, 0, 2)) return 0;
+    for (int i = 0; i < 8; ++i) if (s_put[i].trap == o) door_back(i);
+    if (g_tj_ret != 1u) return 1;
+    if (!call(cpu, FN_EMPTY, a, 0, 0, 1)) return 0;
+    psx_mod_write_byte(o + 236u, 5u);
+    psx_mod_write_half(o, (uint16_t)rs(a));
+    psx_mod_write_half(o + 4u, (uint16_t)rs(a + 4u));
+    psx_mod_write_byte(o + 298u, (uint8_t)(200 * (rs(a + 4u) + 696) / 1392));   /* how far back it is drawn */
+    return 1;
+}
+/* 1: it does nothing to who put it down, nor to who was already standing there: going up to
+ * somebody and putting it down under it could not be escaped. Off it once, and it works */
+int tj_trap_spares(uint32_t a, uint32_t b) {
+    for (int i = 0; i < 8; ++i) {
+        if (!s_put[i].trap || (s_put[i].trap != a && s_put[i].trap != b)) continue;
+        const int who = tj_actor_slot(s_put[i].trap == a ? b : a);
+        return who >= 0 && (s_put[i].left < 0 || (s_put[i].on >> who & 1));
+    }
+    return 0;
+}
+int tj_trap_unseen(uint32_t object, int viewer) {
+    for (int i = 0; i < 8; ++i)
+        if (s_put[i].trap == object && object) return s_put[i].who == viewer && s_put[i].left > 0 && !(s_put[i].left & 1);
+    return 0;
+}
+static int trap_kind(uint32_t kind) {
+    if (kind == KENNEL) return 1;
+    for (uint32_t at = TRAP_KINDS; at < TRAP_KINDS + 13u * 16u; at += 16u) if (psx_mod_read_half(at) == kind) return 1;
+    return 0;
+}
+int tj_trap_slot(uint32_t slot) { return trap_kind(psx_mod_read_half(ID_KINDS + 8u * slot)); }
+int tj_trap_part(uint32_t object) {
+    if (trap_kind(rb(object + 237u))) return 1;
+    const uint32_t of = rw(object + 264u);          /* the kennel's head, the cooker's door */
+    if (of < 0x80010000u || of >= 0x80800000u || of & 3u || rw(of + 264u) != object) return 0;
+    return trap_kind(rb(of + 237u));
+}
+
 /* a step of the bite */
 static int bite(struct CPUState* cpu, uint32_t k) {
     const uint32_t h = rw(k + 264u), room = rw(k + 216u), v = tj_actor((int)rb(h + 273u) & 3);
@@ -351,7 +558,10 @@ static int bite(struct CPUState* cpu, uint32_t k) {
 }
 /* (tomjerry_four.c calls it: a plugin has one filter for each address) */
 int tj_kennel_step(struct CPUState* cpu) {
-    if (!tj_big_memory() || g_tj_half == 2) return 0;
+    if (g_tj_half == 2) return 0;
+    put_step();
+    puffs_step();
+    if (!tj_big_memory()) return 0;
     uint32_t done[4] = {0};
     for (int i = 0; i < tj_players() && i < 4; ++i) {
         const uint32_t room = rw(tj_actor(i) + 216u);
@@ -361,6 +571,7 @@ int tj_kennel_step(struct CPUState* cpu) {
         const uint32_t k = seen ? 0u : kennel_in(room);
         if (!k) continue;
         if (!ours(k)) { if (!prepare(cpu, k)) return 1; continue; }
+        keep(k);
         const uint32_t state = rb(k + 236u);
         if (state == 9u) { if (!bite(cpu, k)) return 1; continue; }
         for (int j = 0; state == 8u && j < tj_players() && j < 4; ++j) {
@@ -385,6 +596,11 @@ int tj_kennel_step(struct CPUState* cpu) {
 static int press_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
     const uint32_t a = cpu->gpr[4];
+    if (tj_actor_slot(a) >= 0) {
+        const uint32_t held = rw(a + 368u);
+        put_down(a, tj_actor_slot(a));
+        if (!put_here(cpu, a) || rw(a + 368u) != held) return 1;     /* (else X would now set the trap of the room there) */
+    }
     if (!tj_big_memory() || tj_actor_slot(a) < 0 || rw(a + 368u) || rw(a + 216u) < 0x80000000u) return 0;
     const uint32_t k = kennel_in(rw(a + 216u));
     if (!k || !ours(k) || rb(k + 236u) != 6u || !before(k, a, 135, 0)) return 0;
@@ -401,6 +617,8 @@ static int pick_filter(struct CPUState* cpu, uint32_t address) {
 }
 
 PSX_MOD_CONSTRUCTOR(tomjerry_kennel_register) {
+    tj_state_add_more(s_put, sizeof s_put);
+    tj_state_add_more(s_puff, sizeof s_puff);
     (void)psx_mod_register_function_filter_plugin(PLUGIN, FN_PICK, pick_filter);
     (void)psx_mod_register_function_filter_plugin(PLUGIN, FN_PRESS, press_filter);
 }

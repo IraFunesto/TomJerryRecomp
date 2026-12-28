@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.5.0
+
+### New
+
+**Menus without black bands**
+- The menu pictures, the opening pictures, the film, LOADING and the level book fill the whole window at any shape, up to 32:9. The drawings go on past the edges of the original ones.
+- The level book is drawn in perspective with its pages going on at the sides; its pages turn more smoothly.
+- With the HD textures: the logos, the boar's film at the start and the word LOADING are in high definition too, and the pale fringe along the outlines of the menu pictures is gone.
+
+**Language**
+- The launcher has a Language option (Mods, Game): the game starts in that language and leaves its language page out.
+- LOADING and the PRESENTS of the first picture are written in the chosen language.
+
+**House and objects in high detail**
+- All 15 rooms, the furniture, the traps and the things one throws have new models with light and shadows, on Vulkan and OpenGL. They are a download of their own; the option "House and objects" goes back to the originals at any time, and online each PC chooses for itself.
+- Antialiasing of the edges.
+
+**Characters**
+- Three more playable characters, inside the program: Uncle Pecos and Peep on Jerry's side, Tiny the bulldog on Tom's, each with a second set of colours. Their wide or small bodies count for the blows.
+- Choosing a character: left and right change the character and the costume, down goes to the health bar. Every player has their own row, with 3 and 4 players too.
+
+**Controls**
+- One button to throw, and one to put a trap down, instead of two (options "Throwing" and "Putting traps down"). Every PC has its own choice.
+- A trap can be put down anywhere, doorways too, exactly where the player stands. It works at once, but spares whoever stands on it until they step off. A new press of tiptoe right after takes it up again.
+- "Restart the level" in the pause menu.
+
+**Online**
+- Who is knocked out watches the others: L1/R1 for the next player, Triangle for the whole level from above, L2/R2 to zoom.
+- A match waits on the LOADING picture until every PC has loaded: each nickname has its percentage, and the host starts it with X. The same at the choice of the characters.
+- The OPTIONS of the main menu work during an online session.
+- `tj_online.log` says for every player how many pictures a second they make and who is waiting for whom.
+
+### Faster
+- OpenGL no longer draws every scene twice.
+- Vulkan prepares two pictures at a time, no longer waits for the whole card when the memory for the models is full, clears the screen on the card and keeps the rooms there.
+- The views of the other players, when hidden, are no longer built and drawn.
+- Replayed frames take fewer snapshots.
+- The pictures at the sides of the menus send only the rows that changed.
+
+### Fixed
+
+**Crashes and hangs**
+- A thing in flight could be freed twice, a defect of the original game: the memory broke and the game crashed minutes later.
+- The report written when the game stops for two seconds could stop it for good.
+- An unknown graphics command is left out and written to the log instead of ending the game.
+
+**Online**
+- PCs parted by some frames after RESTART: a replayed frame now is the same as the first, to the processor cycle.
+- PCs that had played before differed from freshly started ones, with endless reloads.
+- The accented A of "AUMENTO VELOCITA" read random memory and made the PCs differ.
+- The margin for late buttons fell too low and the match slowed down; a faster PC now gives way to a slower one.
+
+**Match**
+- An invisible or protected player could be hurt at every step by a sprung trap (knocked out at once).
+- The milk puddle, the kennel's ring and the traps act where they are seen. Spike's kennel stays set when everybody leaves the room.
+- The close-up at the end, the previews of the rooms beyond the doors, and the furniture behind them.
+- The one-button throw no longer starts by itself after a blow.
+- The countdown and the music start when everybody is ready.
+
+**Menus**
+- The level book: no squares on the covers, no steps where the page bends, no light triangles when it lands, both pages in the same perspective from the first opening.
+- The menu music comes back when leaving the level book.
+- "VELOCITA" with its accent is written right in Italian.
+
 ## 0.4.0
 
 ### New

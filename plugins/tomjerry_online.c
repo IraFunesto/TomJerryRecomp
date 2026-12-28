@@ -1,5 +1,6 @@
 #include <stdarg.h>
 #include "psx_modrb.h"
+#include "gpu.h"
 extern void psx_dispatch_call(struct CPUState* cpu, uint32_t addr, uint32_t return_addr);
 #include <stdint.h>
 #include <stdio.h>
@@ -47,14 +48,19 @@ extern void psx_dispatch_call(struct CPUState* cpu, uint32_t addr, uint32_t retu
 #define CONNECT_MS     15000         /* join: give up when the host does not answer */
 #define MAGIC          0x4F4A4D54u   /* "TMJO" */
 #define BEACON_MAGIC   0x424A4D54u   /* "TMJB" */
-#define VERSION        6u
+#if defined(PSX_PORT) && defined(PSX_NO_DEBUG_TOOLS)
+#define VERSION        130u   /* the ported code keeps another clock: in the menus it parts from the usual build */
+#else
+#define VERSION        27u
+#endif
 
 enum { ROLE_NONE, ROLE_HOST, ROLE_JOIN };
 enum { ST_OFF, ST_WAIT, ST_PING, ST_SAVE, ST_SEND, ST_DRAIN, ST_RELOAD, ST_LOAD, ST_PLAY, ST_DEAD };
 enum { MSG_HELLO = 1, MSG_STATE = 2, MSG_PAD = 3, MSG_CHECK = 4,
        MSG_PING = 5, MSG_PONG = 6, MSG_DELAY = 7, MSG_SETTINGS = 8, MSG_MARGIN = 9,
        MSG_SESSION = 10, MSG_RESYNC = 11,
-       MSG_NAME = 12, MSG_ROOM = 13, MSG_GONE = 14, MSG_KEEP = 15 };
+       MSG_NAME = 12, MSG_ROOM = 13, MSG_GONE = 14, MSG_KEEP = 15, MSG_CAST = 16,
+       MSG_LOAD = 17 };
 
 /* The host is in the middle: the others are connected to it alone. More than two
  * are tomjerry_four.c's match. */
@@ -116,15 +122,18 @@ typedef struct {                    /* another PC (the host's: those who joined;
     size_t tx_len, tx_cap, tx_off;
     int slot;                       /* its player */
     int ready;                      /* hello and settings checked */
+    uint32_t cast;                  /* its files of characters (tj_cast_files) */
     char name[NAME_CAP];
     struct sockaddr_in udp;         /* where its UDP comes from (host: learned) */
     int udp_ok;
     uint32_t peer_ms, peer_ms_at;   /* its last send time, and when it came */
     int bonus;                      /* lockstep: frames more it asks for */
     float ahead;                    /* rollback: frames it runs past its confirmed ones */
+    uint32_t early;                 /* rollback: how early each player's buttons come there (early_pack) */
     int pongs;
     DWORD rtt_max;
     uint32_t rbc[8], rbc_f[8];      /* rollback: its checksums */
+    uint32_t rbm[8];                /* and those of what counts in the match */
     int differs;                     /* checks in a row that did not agree */
     uint32_t check, check_frame;    /* lockstep: its checksum */
     int check_ok;
@@ -160,6 +169,8 @@ static uint32_t s_newest[MAX_PLAYERS];        /* newest frame + 1 stored, per pl
  * host's delay (the same on both PCs): 2 near, up to 4 far. */
 static int s_rb_local = 2, s_ping_delay = MIN_DELAY + 1;
 #define RB_LOCAL_DELAY s_rb_local
+static int s_local_learnt;           /* s_rb_local comes from this session */
+#define RB_LOCAL_MOST 5
 static int s_rb;                       /* rollback play is on */
 static uint32_t s_rb_confirmed;        /* the frames below were played with the real buttons */
 static PSXModPad s_used[MAX_PLAYERS][RING];   /* the buttons each frame was played with */
@@ -169,7 +180,7 @@ static uint32_t s_last_frame[MAX_PLAYERS];
 extern int psx_audio_out_stats(double* fill_ms, double* target_ms, uint64_t* underruns, uint64_t* overflow_drops, double* correction, int* legacy, int* host_rate);
 static uint32_t s_rb_rollbacks, s_rb_deepest, s_rb_stalls, s_rb_guessed, s_rb_slowed;
 static float s_rb_ahead_avg;           /* frames past the confirmed ones, here */
-static uint32_t s_rbc_mine[8], s_rbc_mine_f[8], s_rbc_sent;
+static uint32_t s_rbc_mine[8], s_rbm_mine[8], s_rbc_mine_f[8], s_rbc_sent;
 static uint32_t s_check_frame, s_check_mine;
 static int s_check_mine_ok;
 static uint32_t s_crc, s_crc_next, s_crc_frame;   /* the check in progress (ram_checksum_part) */
@@ -204,6 +215,8 @@ static double s_work_sum, s_work_max, s_prev_exit;
 static uint32_t s_work_n, s_work_over18, s_work_over21;
 
 #define PACKAGE "tomjerry.widescreen"
+static int s_cast_same;             /* every PC has the same files of characters of its own (tomjerry_cast.c) */
+uint32_t tj_cast_files(void);
 static int s_hide;                  /* each player sees their own view only (the host's choice) */
 static int s_hide_choice = -1;      /* chosen in the menu; -1: the launcher's option */
 #define MATCH_CODE_AT 0x8003D64Cu       /* GAME.OVL, the match loop: there when a match is on */
@@ -231,6 +244,7 @@ static int me(void) {
     for (int i = 0; i < s_order.n; ++i) if (s_order.slot[i] == s_slot) return i;
     return s_slot;
 }
+static int s_view_next = -1; /* ... from the next picture on */
 static int s_view_left;      /* the session ended in a match: the view stays as it was until that closes */
 
 static int env_on(const char* name) {   /* set and not empty */
@@ -656,6 +670,7 @@ static void peer_open(Peer* p, SOCKET sock) {
     p->tx_len = p->tx_off = 0;
     p->ready = 0;
     p->udp_ok = 0;
+    p->cast = 0;
     p->ip = 0;
     {
         struct sockaddr_in a;
@@ -670,12 +685,15 @@ static void peer_open(Peer* p, SOCKET sock) {
     send_msg(p, MSG_NAME, name, sizeof name);
     char settings[SETTINGS_CAP];
     game_settings(settings, sizeof settings);
+    const uint32_t cast = tj_cast_files();
+    send_msg(p, MSG_CAST, &cast, 4);
     send_msg(p, MSG_SETTINGS, settings, (uint32_t)strlen(settings) + 1u);
 }
 
 /* the session's per-game values, before the first frame */
 static void session_reset(void) {
     s_rb_refused = 0;
+    s_local_learnt = 0;
     {   /* The same timing on every PC: the runtime's host enhancements that
          * make PCs part are off, as under the framework's own netplay (idle
          * skip, the sound's catch-up drop, turbo loads, FMV skip -- with idle
@@ -754,8 +772,12 @@ static void session_begin(void) {
     session_reset();
     s_hide = hide_wanted();
     s_keep = keep_wanted();
+    const uint32_t cast = tj_cast_files();
+    s_cast_same = cast != 0;
+    for (int i = 0; i < s_npeers; ++i) s_cast_same &= s_peer[i].cast == cast;
+    if (cast) say("the characters of one's own: %s", s_cast_same ? "every PC has them" : "not on every PC, left out");
     for (int i = 0; i < s_npeers; ++i) {
-        uint32_t body[4] = { (uint32_t)(i + 1), (uint32_t)(s_npeers + 1), (uint32_t)s_hide | (uint32_t)s_keep << 1, (uint32_t)s_rb };
+        uint32_t body[4] = { (uint32_t)(i + 1), (uint32_t)(s_npeers + 1), (uint32_t)s_hide | (uint32_t)s_keep << 1 | (uint32_t)s_cast_same << 2, (uint32_t)s_rb };
         s_peer[i].slot = i + 1;
         send_msg(&s_peer[i], MSG_SESSION, body, sizeof body);
     }
@@ -916,8 +938,9 @@ uint32_t tj_ram_end(void);   /* tomjerry_memory.c: above 2 MB with big-memory, w
 /* The checksum is spread over CHECK_PARTS frames (no hitch on the frame of
  * the check): each PC adds the same part on the same lockstep frame. */
 #define CHECK_PARTS 16u
+static int s_big_ram;
 #define GLYPHS        0x80051CBCu   /* letters drawn this frame (300 at most) */
-static struct { uint32_t lo, hi; } s_skip[96];
+static struct { uint32_t lo, hi; } s_skip[640];
 static int s_nskip;
 static void skip(uint32_t lo, uint32_t n) {
     if (lo >= 0x80010000u && lo < 0x80800000u && n && s_nskip < (int)(sizeof s_skip / sizeof s_skip[0])) { s_skip[s_nskip].lo = lo & ~3u; s_skip[s_nskip++].hi = lo + n; }
@@ -925,10 +948,10 @@ static void skip(uint32_t lo, uint32_t n) {
 /* test: Tom loses at this frame, on both PCs alike; with more players all but the
  * first, one every 300 frames */
 static void test_ko(void) {
-    static int at = -1;
-    if (at < 0) { const char* v = getenv("TJ_ONLINE_KO"); at = v ? atoi(v) : 0; }
+    static int at = -1, gap = 300;          /* frame[:frames to the next] */
+    if (at < 0) { const char* v = getenv("TJ_ONLINE_KO"); at = v ? atoi(v) : 0; if (v && strchr(v, ':')) gap = atoi(strchr(v, ':') + 1); }
     if (at > 0 && s_frame == (uint32_t)at && in_match()) psx_mod_write_half(0x8006CE50u + 684u, 0);
-    for (int i = 2; at > 0 && i < tj_players(); ++i) if (s_frame == (uint32_t)at + 300u * (uint32_t)(i - 1) && in_match()) psx_mod_write_half(tj_actor(i) + 684u, 0);
+    for (int i = 2; at > 0 && i < tj_players(); ++i) if (s_frame == (uint32_t)at + (uint32_t)gap * (uint32_t)(i - 1) && in_match()) psx_mod_write_half(tj_actor(i) + 684u, 0);
 }
 /* test: from this frame, every 300, all stand side by side with brooms in their pockets, on every PC alike */
 static void test_arm(void) {
@@ -955,6 +978,21 @@ static void test_split(void) {
     }
 }
 
+#define HEAP_PTR      0x800326C8u    /* -> {first block, end, ...} */
+/* test: from this frame this PC alone has rubbish in the unused part of every object: nobody may send the game again */
+static void test_rubbish(void) {
+    static int at = -1;
+    if (at < 0) { const char* v = getenv("TJ_ONLINE_RUBBISH"); at = v ? atoi(v) : 0; }
+    if (at <= 0 || s_frame < (uint32_t)at || !in_match() || psx_mod_read_word(0x8006B104u) < 60u) return;
+    const uint32_t heap = psx_mod_read_word(HEAP_PTR), end = psx_mod_read_word(heap + 4u);
+    uint32_t o = psx_mod_read_word(heap);
+    for (int guard = 0; guard < 4096 && o >= 0x80010000u && o < end && o < CHECK_END; ++guard) {
+        const uint32_t head = psx_mod_read_word(o);
+        if (head >> 31 && (head & 0x7FFFFFFCu) == 300u) psx_mod_write_word(o + 4u + 84u, 0x00228790u);
+        o += (head & 0x7FFFFFFCu) + 4u;
+    }
+}
+
 /* test: a power-up's message all the time, on every PC alike */
 static void test_say(void) {
     static int every = -1;
@@ -967,8 +1005,37 @@ static void test_say(void) {
     psx_mod_write_word(0x8006A930u, 1u);
 }
 
+/* in the order of their places, so that going through the memory looks at one at a time */
+static int skip_order(const void* a, const void* b) {
+    const uint32_t x = *(const uint32_t*)a, y = *(const uint32_t*)b;
+    return x < y ? -1 : x > y;
+}
+static int s_skip_now;
+/* The game's own memory allocator (0x800143C8): blocks one after the other, each with a word
+ * before it, in use (bit 31) and how many bytes. What is in the free ones is what was there
+ * before: old packets, old pictures, other on every PC. It means nothing, and was taken for a
+ * difference: the match stopped and the host's game was sent again, twelve times in an evening. */
+static void skip_free_memory(void) {
+    const uint32_t heap = psx_mod_read_word(HEAP_PTR);
+    if (heap < 0x80010000u || heap >= 0x80800000u) return;
+    const uint32_t end = psx_mod_read_word(heap + 4u);
+    uint32_t at = psx_mod_read_word(heap);
+    for (int guard = 0; guard < 4096 && at >= 0x80010000u && at < end && at < CHECK_END; ++guard) {
+        const uint32_t head = psx_mod_read_word(at), bytes = head & 0x7FFFFFFCu;
+        if (!(head >> 31)) skip(at + 4u, bytes);
+        at += bytes + 4u;
+    }
+}
+/* a block in use, all of it */
+static void skip_block(uint32_t at) {
+    if (at < 0x80010004u || at >= 0x80800000u) return;
+    const uint32_t head = psx_mod_read_word(at - 4u);
+    if (head >> 31 && (head & 0x7FFFFFFCu) < 0x10000u) skip(at, head & 0x7FFFFFFCu);
+}
+
 static void skip_list(void) {
     s_nskip = 0;
+    skip_free_memory();
     skip(0x801FE000u, 0x2000u);                      /* the stack: what past calls left there */
     for (uint32_t i = 0; k_skip[i][0]; ++i) skip(k_skip[i][0], k_skip[i][1]);
     skip(0x8006E3A8u, 0x12F8u);                      /* the closing circle's packets: each on its own view */
@@ -985,6 +1052,7 @@ static void skip_list(void) {
          * there, depend on each PC's view */
         for (uint32_t i = 0; i < 2; ++i) skip(psx_mod_read_word(0x8006B2C0u + 4u * i) | 0x80000000u, tj_packet_bytes((int)i));
         skip(0x8006B808u, 4u);
+        skip(0x8006F798u, 2u * 0x3400u);             /* the letters' ready-made packets, one lot for each list */
         skip(0x80075FA0u, 16u);                      /* the flash over a view: a packet that always stays there, tied
                                                         to the list each PC draws, long after the flash */
         skip(0x8006A6B0u, 4u);                       /* how many lines the picture before the end of a round took:
@@ -996,6 +1064,11 @@ static void skip_list(void) {
                 skip(psx_mod_read_word(0x8006B670u + 24u * t + 4u * k) | 0x80000000u, 4u * psx_mod_read_half(0x8006B684u + 24u * t));
         skip(0x8006C8F0u + 292u, 4u);                /* the goal icons' size: the HUD option's */
         skip(0x8006C7C0u + 292u, 4u);
+        skip(0x80077210u, 8u);                       /* where the star of a blow is on the screen, in each view */
+        for (uint32_t i = 0; i < 2u; ++i) {          /* the health bars' ready-made packets, linked into each PC's list */
+            skip_block(psx_mod_read_word(0x8006CA28u + 312u + 4u * i));
+            skip_block(psx_mod_read_word(0x8006CE50u + 312u + 4u * i));
+        }
         skip(0x8006CA28u + 420u, 96u);
         skip(0x8006CE50u + 420u, 96u);
         skip(0x8006CA28u + 308u, 4u);                /* where a head is on the screen: drawing only */
@@ -1009,11 +1082,20 @@ static void skip_list(void) {
         skip(0x80068DE8u, 2u * 15600u);              /* their count, made anew for every picture: a line that names a */
         skip(GLYPHS, 4u);                            /* button says L1, LB or L as this PC's pad has it */
     }
+    qsort(s_skip, (size_t)s_nskip, sizeof s_skip[0], skip_order);
+    int n = 0;                                       /* those that overlap made one */
+    for (int i = 0; i < s_nskip; ++i) {
+        if (n && s_skip[i].lo <= s_skip[n - 1].hi) { if (s_skip[i].hi > s_skip[n - 1].hi) s_skip[n - 1].hi = s_skip[i].hi; }
+        else s_skip[n++] = s_skip[i];
+    }
+    s_nskip = n;
+    s_skip_now = 0;
 }
 /* the end of the skipped range a is in, or 0 */
 static uint32_t skipped(uint32_t a) {
-    for (int i = 0; i < s_nskip; ++i) if (a >= s_skip[i].lo && a < s_skip[i].hi) return (s_skip[i].hi + 3u) & ~3u;
-    return 0;
+    if (s_skip_now >= s_nskip || (s_skip_now && s_skip[s_skip_now - 1].hi > a)) s_skip_now = 0;     /* from the start again */
+    while (s_skip_now < s_nskip && s_skip[s_skip_now].hi <= a) ++s_skip_now;
+    return s_skip_now < s_nskip && a >= s_skip[s_skip_now].lo ? (s_skip[s_skip_now].hi + 3u) & ~3u : 0;
 }
 
 /* the third's and fourth's own memory (tomjerry_four.c), above what is compared piece
@@ -1065,6 +1147,14 @@ static void remote_store(int slot, uint32_t frame, const PSXModPad* pad) {
     s_pad[slot][frame % RING] = *pad;
     s_have[slot][frame % RING] = frame + 1;
     s_at[slot][frame % RING] = GetTickCount() + (uint32_t)s_lag;
+    {   /* test (TJ_ONLINE_JITTER ms): now and then the buttons of 8 frames are held up and arrive together */
+        static int jitter = -1;
+        if (jitter < 0) { const char* v = getenv("TJ_ONLINE_JITTER"); jitter = v && v[0] ? atoi(v) : 0; }
+        if (jitter > 0 && (((frame >> 3) * 2654435761u + (uint32_t)slot * 40503u) >> 16) % 12u == 0u) {
+            const int held = jitter - (int)(frame & 7u) * 16;
+            if (held > 0) s_at[slot][frame % RING] += (uint32_t)held;
+        }
+    }
     if (frame + 1 > s_newest[slot]) s_newest[slot] = frame + 1;
     if (s_role == ROLE_HOST && s_slots > 2) {
         PadMsg m = { frame, (uint32_t)slot, *pad };
@@ -1101,6 +1191,31 @@ static int remote_ready(uint32_t frame) {
     return 1;
 }
 
+/* The middle of the game's heap, free all through a match (blocks go at both ends): the rollback's
+ * copies leave it out. 64 KB at each side of it are kept, where a match's new blocks go. */
+static int free_middle(const uint8_t* ram, uint32_t* lo, uint32_t* hi) {
+#define IMG(a) (*(const uint32_t*)(const void*)(ram + ((a) & 0x7FFFFCu)))
+    if (!s_big_ram || IMG(MATCH_CODE_AT) != MATCH_CODE || IMG(MENU_CODE_AT) == MENU_CODE || IMG(0x8006B104u) < 60u) return 0;
+    const uint32_t heap = IMG(HEAP_PTR);
+    if (heap < 0x80010000u || heap >= 0x80800000u) return 0;
+    const uint32_t end = IMG(heap + 4u);
+    uint32_t at = IMG(heap), best = 0, best_end = 0;
+    if (end > 0x80800000u) return 0;
+    for (int guard = 0; guard < 4096 && at >= 0x80010000u && at < end; ++guard) {
+        const uint32_t head = IMG(at), next = at + 4u + (head & 0x7FFFFFFCu);
+        if (next <= at || next > end) return 0;
+        if (!(head >> 31) && next - at > best_end - best) { best = at; best_end = next; }
+        at = next;
+    }
+    if (at >= end && best_end - best >= 0x40000u) {
+        *lo = ((best & 0x7FFFFFu) + 0x10000u + 63u) & ~63u;
+        *hi = ((best_end & 0x7FFFFFu) - 0x10000u) & ~63u;
+        return 1;
+    }
+    return 0;
+#undef IMG
+}
+
 /* The checked memory of the last two checks, kept so that a mismatch can be
  * written out (online_desync_<role>_<frame>.bin, eight in a session) and the two
  * PCs' files compared: by the time the other PC's checksum arrives the game
@@ -1109,6 +1224,7 @@ static int remote_ready(uint32_t frame) {
 static uint32_t* s_rb_keep[2];
 static uint32_t s_rb_keep_f[2];
 static int s_rb_dumped;
+static double s_check_ms;            /* what the last check took */
 
 static void rb_check_compare(Peer* p, uint32_t frame) {
     const uint32_t i = (frame / CHECK_EVERY) % 8u;
@@ -1116,10 +1232,15 @@ static void rb_check_compare(Peer* p, uint32_t frame) {
     if (s_rbc_mine[i] != p->rbc[i]) {
         fprintf(stdout, "TOMJERRY ONLINE: DESYNC with player %d at frame %u (mine %08X, theirs %08X)\n", p->slot + 1, frame, s_rbc_mine[i], p->rbc[i]);
         fflush(stdout);
+        const int leftovers = s_rbm_mine[i] == p->rbm[i];
         /* one alone may be a moment: while a level loads, a copy may be a byte further than another */
-        if (++p->differs >= 2) s_resync_wanted = s_role == ROLE_HOST;
+        if (leftovers) p->differs = 0;
+        else if (++p->differs >= 2) s_resync_wanted = s_role == ROLE_HOST;
         const uint32_t k = (frame / CHECK_EVERY) & 1u;
-        if (s_rb_dumped < 8 && s_rb_keep[k] && s_rb_keep_f[k] == frame) {
+        static int told;
+        if (leftovers && told < 20) { ++told; say("frame %u: the match is the same, leftovers in the memory are not (nothing to do)", frame); }
+        /* (three megabytes to the disk in the middle of a match: of leftovers only for a test) */
+        if (s_rb_dumped < (leftovers ? env_on("TJ_ONLINE_KEEP") : 2) && s_rb_keep[k] && s_rb_keep_f[k] == frame) {
             char path[96];
             snprintf(path, sizeof path, "online_desync_p%d_%u.bin", s_slot + 1, frame);
             FILE* df = fopen(path, "wb");
@@ -1143,6 +1264,14 @@ static void check_compare(Peer* p) {
     if (++p->differs >= 2) s_resync_wanted = s_role == ROLE_HOST;
 }
 
+/* How hard each PC works, every ten seconds: with it the log of any PC says who slows the
+ * match down and with what. Microseconds a picture: all, the work, of it what is played
+ * again, the wait for the others' buttons, and pictures whose work was over the time. */
+static void load_say(int who, const uint32_t w[5]) {
+    say("player %d%s: %.1f pictures a second, %.2f ms of work each (%.2f of it played again), %.2f ms waiting for the others, %u of 600 too long",
+        who, who == s_slot + 1 ? " (this PC)" : "", w[0] ? 1e6 / (double)w[0] : 0.0, w[1] / 1000.0, w[2] / 1000.0, w[3] / 1000.0, w[4]);
+}
+
 /* one arrived message other than the state; NULL, or why the other PC
  * cannot play with this one */
 static const char* handle_message(Peer* p, uint32_t type, const uint8_t* body, uint32_t len) {
@@ -1154,11 +1283,13 @@ static const char* handle_message(Peer* p, uint32_t type, const uint8_t* body, u
         if (m.frame >= (s_rb ? s_rb_confirmed : s_frame) && m.frame < s_frame + RING - RB_WINDOW - 2 && !env_on("TJ_ONLINE_NOTCPPADS") &&
             (s_role == ROLE_JOIN || (int)m.slot == p->slot))   /* the host takes each player's from that player */
             remote_store((int)m.slot, m.frame, &m.pad);
-    } else if (type == MSG_CHECK && len == 8) {
+    } else if (type == MSG_CHECK && (len == 8 || len == 12)) {
         uint32_t f, c;
         memcpy(&f, body, 4); memcpy(&c, body + 4, 4);
         if (s_rb) {
             p->rbc[(f / CHECK_EVERY) % 8u] = c;
+            if (len == 12) memcpy(&p->rbm[(f / CHECK_EVERY) % 8u], body + 8, 4);
+            else p->rbm[(f / CHECK_EVERY) % 8u] = c;
             p->rbc_f[(f / CHECK_EVERY) % 8u] = f;
             rb_check_compare(p, f);
             return NULL;
@@ -1214,13 +1345,20 @@ static const char* handle_message(Peer* p, uint32_t type, const uint8_t* body, u
         memcpy(b, body, sizeof b);
         s_hide = b[2] & 1u;
         s_keep = b[2] >> 1 & 1u;
+        s_cast_same = b[2] >> 2 & 1u;
         s_rb = b[3] != 0;   /* the host's netcode */
         if (b[1] < 2u || b[1] > MAX_PLAYERS || b[0] < 1u || b[0] >= b[1]) return "the host sent a bad start";
         session_players((int)b[1], (int)b[0]);
         say("the host started: %d players, this PC is player %d", s_slots, s_slot + 1);
+    } else if (type == MSG_CAST && len == 4) {
+        memcpy(&p->cast, body, 4);
     } else if (type == MSG_KEEP && len == 4 && s_role == ROLE_JOIN) {
         s_keep = body[0] != 0;
         say("the host chose: if the games differ, %s", s_keep ? "each goes on with its own" : "at once from the host's");
+    } else if (type == MSG_LOAD && len == 20) {
+        uint32_t w[5];
+        memcpy(w, body, sizeof w);
+        load_say(p->slot + 1, w);
     } else if (type == MSG_PING && len == 4) {
         send_msg(p, MSG_PONG, body, 4);
     } else if (type == MSG_PONG && len == 4) {
@@ -1405,9 +1543,19 @@ static int ui_can_start(void) {
 static int s_naming;
 static char s_new_name[NAME_CAP];
 #define NAME_LETTERS 12
-static int key_is_down(void) {               /* the keyboard moves the pad too: not then */
-    for (int k = 8; k < 0xF0; ++k) if (GetAsyncKeyState(k) & 0x8000) return 1;
-    return 0;
+static int key_held(int k) {
+    static int test = -1;                    /* test: a key that Windows says is down, always */
+    if (test < 0) { const char* v = getenv("TJ_TEST_STUCK_KEY"); test = v ? (int)strtol(v, NULL, 0) : 0; }
+    return (test && k == test) || (GetAsyncKeyState(k) & 0x8000) != 0;
+}
+/* The keyboard moves the pad too: not while a name is written, nor with its last key. Only
+ * the keys pressed for the name count. On a friend's PC Windows says that a key is down all
+ * the time: with every key counted, the page never took a button. */
+static uint8_t s_name_key[256];
+static int key_is_down(void) {
+    int any = 0;
+    for (int k = 8; k < 0xF0; ++k) if (s_name_key[k]) any |= s_name_key[k] = (uint8_t)key_held(k);
+    return any;
 }
 static void naming_end(void) {
     char t[NAME_CAP];
@@ -1421,10 +1569,11 @@ static void naming_keys(void) {              /* once a picture */
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     size_t n = strlen(s_new_name);
     for (int k = 8; k < 0xF0; ++k) {
-        const uint8_t down = pid == GetCurrentProcessId() && (GetAsyncKeyState(k) & 0x8000) != 0;
-        const int hit = down && !was[k];
+        const uint8_t down = (uint8_t)key_held(k);
+        const int hit = down && !was[k] && pid == GetCurrentProcessId();
         was[k] = down;
         if (!hit || !s_naming) continue;
+        s_name_key[k] = 1;
         char c = 0;
         if ((k >= 'A' && k <= 'Z') || (k >= '0' && k <= '9')) c = (char)k;
         else if (k >= VK_NUMPAD0 && k <= VK_NUMPAD9) c = (char)('0' + k - VK_NUMPAD0);
@@ -1435,7 +1584,7 @@ static void naming_keys(void) {              /* once a picture */
         if (c && n < NAME_LETTERS) { s_new_name[n++] = c; s_new_name[n] = 0; }
     }
 }
-static int s_naming_quiet;                   /* pictures without a key, after one */
+static int s_naming_quiet = 8;               /* pictures without a key, after one */
 static void naming_pad(uint32_t pad) {
     static const char set[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     if (s_naming_quiet < 8) return;
@@ -1451,6 +1600,14 @@ static void naming_pad(uint32_t pad) {
 }
 
 static void music_row(int i, char* out, size_t cap);
+/* who is in the room being opened or joined, 0 when only this PC is */
+static int ui_names(void) {
+    int n = 0;
+    if (s_mu.page || (s_ui != UI_HOSTING && s_ui != UI_JOINING)) return 0;
+    while (n < MAX_PLAYERS && s_names[n][0]) ++n;
+    if (s_ui == UI_HOSTING && n > s_npeers + 1) n = s_npeers + 1;
+    return n > 1 ? n : 0;
+}
 /* one line of the page shown: its text ("" empty), 1 when it can be chosen */
 static int ui_row(int i, char* out, size_t cap) {
     out[0] = 0;
@@ -1475,16 +1632,11 @@ static int ui_row(int i, char* out, size_t cap) {
         int n = 0;
         while (n < MAX_PLAYERS && s_names[n][0]) ++n;
         if (s_ui == UI_HOSTING && n > s_npeers + 1) n = s_npeers + 1;
-        if (i == 0 && n > 1 && !go) snprintf(out, cap, "%d %s%s%s", n, ui_text(T_PLAYERS), s_ui == UI_HOSTING ? "" : " - ", s_ui == UI_HOSTING ? "" : ui_text(T_WAIT_HOST));
+        if (i == 0 && n > 1 && !go) snprintf(out, cap, "%d %s", n, ui_text(T_PLAYERS));
         else if (i == 0) snprintf(out, cap, "%s", ui_text(go ? T_STARTING : s_ui == UI_HOSTING ? T_WAITING : session_on() ? T_CONNECTING : T_SEARCH));
         if (i == 1 && n < 2 && s_ui == UI_HOSTING && !go) snprintf(out, cap, "%s %d", ui_text(T_PORT), s_port);
-        if ((i == 1 || i == 2) && n > 1)             /* two names a line */
-            for (int k = 2 * i - 2; k < 2 * i && k < n; ++k) {
-                char t[NAME_CAP];
-                tj_game_letters(t, sizeof t, s_names[k]);
-                snprintf(out + strlen(out), cap - strlen(out), "%s%s", k & 1 ? " - " : "", t);
-            }
         if (i == 3 && ui_can_start()) snprintf(out, cap, "%s", ui_text(T_START));
+        else if (i == 3 && n > 1 && !go && s_ui == UI_JOINING) snprintf(out, cap, "%s", ui_text(T_WAIT_HOST));
         if (i == UI_BACK) snprintf(out, cap, "%s", ui_text(T_CANCEL));
         return i == UI_BACK || (i == 3 && ui_can_start());
     }
@@ -1597,12 +1749,24 @@ static int text_filter(struct CPUState* cpu, uint32_t address) {
     const int sel = (int16_t)psx_mod_read_half(SELECTION);
     s_menu_seen = s_ui_frame;
     if (s_mu.page || (s_ui != UI_IDLE && s_state != ST_PLAY)) {
-        char t[48];
-        if (i == 0 && ui_row(5, t, sizeof t), t[0] && !guest_call(cpu, FN_TEXT, t, LINE_Y(5), 0, 0, 0)) return 0;
+        char t[48] = "";
+        if (i == 0) (void)ui_row(5, t, sizeof t);
+        if (t[0] && !guest_call(cpu, FN_TEXT, t, LINE_Y(5), 0, 0, 0)) return 0;
+        /* the players' names one under the other, all as big, between the first line and START */
+        for (int k = 0, n = i == 0 ? ui_names() : 0; k < n; ++k) {
+            char name[NAME_CAP];
+            tj_game_letters(name, sizeof name, s_names[k]);
+            if (!name[0]) continue;
+            s_text_size = 21; s_text_high = 22;
+            const int ok = guest_call(cpu, FN_TEXT, name, 206 - 31 * n / 2 + 31 * k, 0, 0, 0);
+            s_text_size = 35; s_text_high = 0;
+            if (!ok) return 0;
+        }
         const int can = ui_row(i, t, sizeof t);
         if (!t[0]) return 1;   /* nothing on this line */
         guest_string(cpu->gpr[4], t);
-        text_args(cpu, sp, cpu->gpr[4], TEXT_X, LINE_Y(i) + 22, text_size(t), 0, can && i == (s_mu.page ? s_mu.sel : s_ui_sel));
+        static const int k_y[UI_ROWS] = { 96, 158, 204, 284, 330 };      /* round the names */
+        text_args(cpu, sp, cpu->gpr[4], TEXT_X, ui_names() ? k_y[i] : LINE_Y(i) + 22, text_size(t), 0, can && i == (s_mu.page ? s_mu.sel : s_ui_sel));
         return 0;
     }
     if (i == 0) {
@@ -1687,6 +1851,12 @@ int tj_music_now(struct CPUState* cpu) {
     }
     return -1;
 }
+/* The book of the levels is silent, as on the console; but going back from it to the pages
+ * before, the music must return. Nothing plays and the player is free: the menu's track. */
+void tj_music_keep(struct CPUState* cpu) {
+    if (psx_mod_read_word(cpu->gpr[28] + 408u) || psx_mod_read_word(cpu->gpr[28] + 452u)) return;
+    music_play(cpu, s_tracks[0].track, 1);
+}
 void tj_music_set(struct CPUState* cpu, int i) { music_play(cpu, s_tracks[i].track, 1); }
 
 static void ui_close(void) {
@@ -1694,9 +1864,13 @@ static void ui_close(void) {
     if (session_on()) tj_online_cancel();
 }
 
+static struct { uint32_t seen; } s_menu;       /* the same on every PC */
 /* what Cross and Triangle do on the menu; returns 1 when the game does nothing */
 static int action_filter(struct CPUState* cpu, uint32_t address) {
     (void)address;
+    const uint32_t now = psx_mod_read_word(0x800332CCu);
+    if (now - s_menu.seen > 8u) tj_music_keep(cpu);          /* any page of the menus, back from the book */
+    s_menu.seen = now;
     if ((cpu->gpr[31] | 0x80000000u) != RA_ACTION) return 0;
     const int sel = (int16_t)psx_mod_read_half(SELECTION);
     uint32_t pad = cpu->gpr[4] & 0xFFFFu;
@@ -1793,7 +1967,9 @@ static void ui_tick(void) {
     s_ui_frame++;
     if (s_ui == UI_MENU) naming_keys();
     if (s_naming && s_ui != UI_MENU) s_naming = 0;
-    s_naming_quiet = !(s_naming || s_naming_quiet < 8) ? 8 : key_is_down() ? 0 : s_naming_quiet + (s_naming_quiet < 8);
+    static int since;                        /* the name was written: a second at most, whatever the keys do */
+    since = s_naming ? 0 : since + (since < 60);
+    s_naming_quiet = since >= 60 || !(s_naming || s_naming_quiet < 8) ? 8 : key_is_down() ? 0 : s_naming_quiet + (s_naming_quiet < 8);
     if (s_ui == UI_HOSTING && ui_can_start() != could) s_ui_sel = (could = !could) ? 3 : UI_BACK;
     const int st = tj_online_status();
     if (st != s_last_status) {
@@ -1950,6 +2126,44 @@ static DWORD WINAPI join_window_thread(LPVOID arg) {
 #endif
 
 #if defined(_WIN32)
+/* How early each player's buttons come: so many frames of them are here from the present one on
+ * (1: just in time, 0: this frame is guessed, below: older ones too), smoothed. Every PC tells
+ * the others, 5 bits a player in quarters of a frame from -4, the host the worst of all it
+ * knows; so each player learns how late its own buttons may leave. A PC that is quick at
+ * playing again can do with less, and says so in the number itself. */
+static float s_early[MAX_PLAYERS];
+static float s_work_mine;            /* ms a picture, of the last load_tick; 0: not known yet */
+#define EARLY_FREE 0x7FFFu           /* the most, for three players */
+static int early_place(int of, int slot) { return slot < of ? slot : slot - 1; }      /* the sender's own is left out */
+static uint32_t early_pack(const Peer* to) {
+    const float easy = s_work_mine > 0.0f && s_work_mine < 7.0f ? 0.8f : 0.0f;
+    uint32_t w = 0;
+    for (int s = 0; s < MAX_PLAYERS; ++s) {
+        if (s == s_slot) continue;
+        int q = 31;
+        if (s < s_slots) {
+            q = (int)((s_early[s] + easy + 4.0f) * 4.0f);
+            if (q < 0) q = 0; else if (q > 31) q = 31;
+            for (int i = 0; i < s_npeers; ++i) {
+                const Peer* p = &s_peer[i];
+                if (p == to || p->slot == s) continue;
+                const int there = (int)(p->early >> (5 * early_place(p->slot, s)) & 31u);
+                if (there < q) q = there;
+            }
+        }
+        w |= (uint32_t)q << (5 * early_place(s_slot, s));
+    }
+    return w;
+}
+/* the least early this PC's own buttons are anywhere */
+static float early_own(void) {
+    int q = 31;
+    for (int i = 0; i < s_npeers; ++i) {
+        const int there = (int)(s_peer[i].early >> (5 * early_place(s_peer[i].slot, s_slot)) & 31u);
+        if (there < q) q = there;
+    }
+    return (float)q * 0.25f - 4.0f;
+}
 /* one player's last UDP_FRAMES frames of buttons, to one PC */
 static void udp_send_slot(Peer* to, int slot) {
     const uint32_t newest1 = slot == s_slot ? s_last_sent + 1u : s_newest[slot];
@@ -1964,7 +2178,7 @@ static void udp_send_slot(Peer* to, int slot) {
     u.hold_ms = to->peer_ms ? GetTickCount() - to->peer_ms_at : 0;
     /* rollback play: how far this PC runs past the confirmed frames (x16),
      * so the one further ahead can let the others catch up */
-    u.ask_lead = s_rb ? (0x80000000u | (uint32_t)(s_rb_ahead_avg * 16.0f)) : (uint32_t)s_loss_bonus;
+    u.ask_lead = s_rb ? (0x80000000u | early_pack(to) << 16 | (uint16_t)(int16_t)(s_rb_ahead_avg * 16.0f)) : (uint32_t)s_loss_bonus;
     for (int i = 0; i < UDP_FRAMES; ++i) {
         const uint32_t fr = u.newest - (uint32_t)(UDP_FRAMES - 1 - i);
         if ((int32_t)fr < 0 || s_have[slot][fr % RING] != fr + 1) continue;
@@ -2015,7 +2229,7 @@ static void udp_pump(void) {
             if (from.sin_addr.s_addr != p->ip) continue;
         }
         s_stat_udp++;
-        if (u.ask_lead & 0x80000000u) p->ahead = (float)(u.ask_lead & 0xFFFFu) / 16.0f;
+        if (u.ask_lead & 0x80000000u) { p->ahead = (float)(int16_t)(u.ask_lead & 0xFFFFu) / 16.0f; p->early = u.ask_lead >> 16 & EARLY_FREE; }
         else if (u.ask_lead <= 8u) p->bonus = (int)u.ask_lead;
         if (u.echo_ms) {   /* a round trip: now - our time - the time it waited there */
             const uint32_t rtt = GetTickCount() - u.echo_ms - u.hold_ms;
@@ -2082,7 +2296,15 @@ static void stats_tick(void) {
 /* wait for every other player's buttons of a frame (resending ours now and
  * then: another PC may be waiting for them, and a lost packet must not leave
  * both waiting); 0 when the session ended */
+static double s_load_waited;         /* ms, since the last load_tick */
+static int wait_remote_(uint32_t frame);
 static int wait_remote(uint32_t frame) {
+    const double t = now_ms();
+    const int ok = wait_remote_(frame);
+    s_load_waited += now_ms() - t;
+    return ok;
+}
+static int wait_remote_(uint32_t frame) {
     const DWORD t0 = GetTickCount();
     int resent = 0;
     while (!remote_ready(frame)) {
@@ -2177,22 +2399,123 @@ static int pad_same(const PSXModPad* a, const PSXModPad* b) {
            a->analog == b->analog && a->connected == b->connected;
 }
 
-static uint32_t rb_crc(void) {
-    uint32_t h = 2166136261u;
-    skip_list();
-    for (uint32_t a = 0x80010000u, top = CHECK_END; a < top; a += 4) {
-        const uint32_t to = skipped(a);
-        if (to) { a = to - 4u; continue; }
-        h = (h ^ psx_mod_read_word(a)) * 16777619u;
+/* Straight from the console's memory, eight bytes at a time: word by word through the plugins'
+ * door it was the longest frame of every two seconds on a slow PC. */
+extern uint8_t* memory_get_ram_ptr(void);
+static uint64_t sum_range(uint64_t h, uint32_t a, uint32_t end) {
+    const uint8_t* ram = memory_get_ram_ptr();
+    for (; a + 8u <= end; a += 8u) {
+        uint64_t w;
+        memcpy(&w, ram + (a & 0x7FFFFFu), 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 32;
     }
-    for (int i = 0; tj_players() > 2 && k_more[i][0]; ++i)
-        for (uint32_t a = k_more[i][0]; a < k_more[i][1]; a += 4) h = (h ^ psx_mod_read_word(a)) * 16777619u;
+    for (; a < end; a += 4u) h = (h ^ psx_mod_read_word(a)) * 0x9E3779B97F4A7C15ull;
     return h;
+}
+static uint32_t rb_crc(void) {
+    uint64_t h = 2166136261u;
+    skip_list();
+    uint32_t a = 0x80010000u;
+    const uint32_t top = CHECK_END;
+    for (int i = 0; i < s_nskip && a < top; ++i) {
+        if (s_skip[i].lo > a) h = sum_range(h, a, s_skip[i].lo < top ? s_skip[i].lo : top);
+        const uint32_t to = (s_skip[i].hi + 3u) & ~3u;
+        if (to > a) a = to;
+    }
+    if (a < top) h = sum_range(h, a, top);
+    for (int i = 0; tj_players() > 2 && k_more[i][0]; ++i) h = sum_range(h, k_more[i][0], k_more[i][1]);
+    return (uint32_t)(h ^ h >> 32);
+}
+
+/* What a match is made of: the characters (place, health, weapons, what they do), the objects (place,
+ * kind, model, state), the power-ups, the clock. The rest of the memory holds leftovers too: the game
+ * fills in part of a new object only, and in the rest stays what was there, often a character's old
+ * packets, other on every PC. The matches were the same, and yet the host's game was sent again: a
+ * stop of three seconds, in the middle of level 12. Only what counts sends it now. A real difference
+ * anywhere else gets into these sooner or later. */
+static uint32_t rb_crc_match(void) {
+    uint64_t h = 88172645463325252ull;
+    for (int i = 0; i < tj_players(); ++i) {
+        const uint32_t p = tj_actor(i);
+        h = sum_range(h, p, p + 308u);
+        h = sum_range(h, p + 320u, p + 400u);
+        h = sum_range(h, p + 520u, p + 592u);
+        h = sum_range(h, p + 656u, p + 0x428u);
+    }
+    h = sum_range(h, 0x8006B154u, 0x8006B164u);
+    h = (h ^ psx_mod_read_word(0x8006B104u)) * 0x9E3779B97F4A7C15ull;
+    const uint32_t heap = psx_mod_read_word(HEAP_PTR);
+    if (heap >= 0x80010000u && heap < 0x80800000u) {
+        const uint32_t end = psx_mod_read_word(heap + 4u);
+        uint32_t at = psx_mod_read_word(heap);
+        for (int guard = 0; guard < 4096 && at >= 0x80010000u && at < end && at < CHECK_END; ++guard) {
+            const uint32_t head = psx_mod_read_word(at), bytes = head & 0x7FFFFFFCu, o = at + 4u;
+            if (head >> 31 && bytes == 300u) {       /* an object: only what the game always fills in */
+                const uint64_t place = (uint64_t)psx_mod_read_half(o) << 32 | (uint64_t)psx_mod_read_half(o + 2u) << 16 | psx_mod_read_half(o + 4u);
+                h = (h ^ place) * 0x9E3779B97F4A7C15ull;
+                h = (h ^ ((uint64_t)psx_mod_read_word(o + 176u) << 32 | o)) * 0x9E3779B97F4A7C15ull;
+                h = (h ^ ((uint64_t)psx_mod_read_word(o + 232u) << 16 | psx_mod_read_half(o + 236u))) * 0x9E3779B97F4A7C15ull;
+                h ^= h >> 32;
+            }
+            at += bytes + 4u;
+        }
+    }
+    return (uint32_t)(h ^ h >> 32);
 }
 
 /* the game's buttons of a frame. The session's first frames go from the main
  * menu into the game's TWO PLAYER mode by themselves, the same on both PCs. */
 static struct { int32_t mask; } s_lost;      /* the game's players whose PC is gone */
+/* The start of a session: once the host's game is on every PC all stand still in the menu
+ * until the host presses X (1), then the menu goes into MULTIPLAYER by itself (2). Counted
+ * by the frames played, the same on every PC; what is seen of it is laid over the picture
+ * (tomjerry_outside.c), so that each PC can say what it likes. */
+static struct { int32_t on; uint32_t up, from, epoch, still; } s_in;      /* still: after the menu has drawn its list */
+static uint32_t s_in_total;          /* host: how much it sent of its game to each */
+static int s_in_here;                /* the PCs whose buttons have come since */
+/* The PCs do not get there together: who loaded sooner runs ahead into the window, stands and
+ * jolts until the others are level with it (115 times in the user's match, in the choice of
+ * the characters). So X counts only once all have gone on evenly for a second. Each PC's own
+ * affair: what it keeps back is its own button, before it is sent. */
+static uint32_t s_in_calm;
+/* test (TJ_ONLINE_FRAMES): a sum of every part of the machine a snapshot holds, or should */
+static uint32_t part_sum(const void* p, uint32_t n) { const uint8_t* b = (const uint8_t*)p; uint32_t h = 2166136261u; while (n--) h = (h ^ *b++) * 16777619u; return h; }
+static void parts_line(FILE* ff) {
+    extern uint32_t g_psx_icache_tv[1024];
+    extern void timers_get_snapshot(uint16_t*, uint32_t*, uint16_t*, int32_t*, uint32_t*);
+    extern void psx_cycles_service_point(uint64_t*, uint64_t*);
+    extern uint64_t psx_cycles_overclock_rem(void), psx_audio_unpumped_cycles(void);
+    extern void interrupts_rb_get(uint64_t v[4]);
+    extern uint32_t spu_cd_audio_pending(void);
+    static uint8_t buf[1u << 20];
+#define PART(x) { extern uint32_t x##_snapshot_bytes(void); extern void x##_snapshot_write(uint8_t*); const uint32_t n = x##_snapshot_bytes(); if (n <= sizeof buf) { x##_snapshot_write(buf); fprintf(ff, " %08X", part_sum(buf, n)); } else fprintf(ff, " big"); }
+    struct { uint16_t c[4], t[4]; uint32_t m[3], f[3]; int32_t q[3]; } tm;
+    uint64_t v[4], a, b;
+    memset(&tm, 0, sizeof tm);
+    timers_get_snapshot(tm.c, tm.m, tm.t, tm.q, tm.f);
+    interrupts_rb_get(v);
+    psx_cycles_service_point(&a, &b);
+    fprintf(ff, " | %08X %08X", part_sum(g_psx_icache_tv, sizeof g_psx_icache_tv), part_sum(&tm, sizeof tm));
+    PART(dma) PART(cdrom) PART(spu) PART(gpu) PART(sio)
+    fprintf(ff, " %u %u %u %u %u %u %u %u", (unsigned)psx_cycles_overclock_rem(), (unsigned)a, (unsigned)b, (unsigned)v[0], (unsigned)v[1], (unsigned)v[2], (unsigned)psx_audio_unpumped_cycles(), spu_cd_audio_pending());
+#undef PART
+}
+static int in_settled(void) { return s_in_calm >= 60u || s_frame > 1200u; }
+static void in_level(float lead, float spread, int stalled) {
+    static LARGE_INTEGER last;
+    static int trace = -1;
+    LARGE_INTEGER now, hz;
+    QueryPerformanceCounter(&now); QueryPerformanceFrequency(&hz);
+    const double ms = last.QuadPart ? (double)(now.QuadPart - last.QuadPart) * 1000.0 / (double)hz.QuadPart : 0.0;
+    last = now;
+    if (trace < 0) trace = env_on("TJ_ONLINE_TRACE");
+    if (trace && (stalled || ms > 24.0) && s_frame < 6000u)
+        say("trace: frame %u%s took %.1f ms%s, lead %.1f, spread %.1f", s_frame, s_in.on == 1 ? " (start)" : in_match() ? " (match)" : " (menu)", ms, stalled ? ", waited" : "", lead, spread);
+    if (s_in.on != 1) return;
+    if (s_frame < 30u || stalled || ms > 28.0 || spread > 2.4f || lead > 1.0f || lead < -1.6f) { if (!in_settled()) s_in_calm = 0; }
+    else ++s_in_calm;
+}
 static void frame_pads(PSXModPad pads[2], const PSXModPad* all, uint32_t f) {
     const int menu = psx_mod_read_word(MENU_CODE_AT) == MENU_CODE;
     if (menu) {                              /* between two matches: the ones left move up */
@@ -2215,11 +2538,21 @@ static void frame_pads(PSXModPad pads[2], const PSXModPad* all, uint32_t f) {
     if (g_tj_pauser >= 2) { pads[1] = s_extra[g_tj_pauser - 2]; tj_pauser_pad(&pads[1]); }
     else if (menu && !tj_four_page_shown())  /* in the menus the third and fourth move what the second does */
         for (int i = 0; i < 2; ++i) pads[1].buttons &= s_extra[i].buttons;
-    if (f < 40u && s_epoch == 1u) {
-        for (int i = 0; i < 2; ++i) { neutral(&pads[i]); pads[i].connected = 1; }
-        if (f >= 2u && f < 34u) psx_mod_write_half(SELECTION, 1u);
-        if (f >= 28u && f < 32u) pads[0].buttons = (uint16_t)~0x4000u;
+    if (f == 0u && s_epoch == 1u) { s_in.on = 1; s_in.up = 0; s_in.epoch = 1u; s_in.from = 0; }
+    if (!s_in.on) return;
+    if (s_in.epoch != s_epoch) { s_in.epoch = s_epoch; s_in.from = f; s_in.up = 0; }      /* the host's game was sent again */
+    s_in.still = s_in.on == 1 && f - s_in.from >= 24u;
+    if (s_in.on == 1) {
+        const int press = !(all[0].buttons & BTN_CROSS);
+        if (!press && f >= 8u) s_in.up = 1u;
+        else if (press && s_in.up) { s_in.on = 2; s_in.from = f; s_in.still = 0; }
     }
+    const uint32_t k = s_in.on == 2 ? f - s_in.from : 0u;
+    for (int i = 0; i < 2; ++i) { neutral(&pads[i]); pads[i].connected = 1; }
+    for (int i = 0; i < 2; ++i) { neutral(&s_extra[i]); s_extra[i].connected = 1; }
+    if (k >= 2u && k < 34u) psx_mod_write_half(SELECTION, 1u);
+    if (k >= 28u && k < 32u) pads[0].buttons = (uint16_t)~0x4000u;
+    if (k >= 40u) s_in.on = 0;
 }
 
 #if defined(_WIN32)
@@ -2240,14 +2573,52 @@ static uint32_t rb_confirm(void) {
     return 0xFFFFFFFFu;
 }
 
+/* once a live frame: what the one before cost (see load_say) */
+static void load_tick(void) {
+    extern uint64_t g_frame_pacer_idle_ticks;
+    static double last, all, work, waited, replayed;
+    static uint64_t idle;
+    static uint32_t n, slow;
+    LARGE_INTEGER hz;
+    QueryPerformanceFrequency(&hz);
+    const double t = now_ms(), rested = (double)(g_frame_pacer_idle_ticks - idle) * 1000.0 / (double)hz.QuadPart;
+    idle = g_frame_pacer_idle_ticks;
+    if (s_frame > 1u && t - last < 1000.0) {
+        const double w = t - last - rested - s_load_waited;
+        all += t - last; work += w; waited += s_load_waited; ++n;
+        if (w > 1000.0 / 60.0) ++slow;
+    } else n = slow = 0, all = work = waited = 0.0, replayed = s_rb_replay_ms;
+    last = t;
+    s_load_waited = 0.0;
+    if (n < 600u) return;
+    uint32_t w[5] = { (uint32_t)(all * 1000.0 / n), (uint32_t)(work * 1000.0 / n), (uint32_t)((s_rb_replay_ms - replayed) * 1000.0 / n), (uint32_t)(waited * 1000.0 / n), slow };
+    load_say(s_slot + 1, w);
+    s_work_mine = (float)w[1] / 1000.0f;
+    send_msg_all(MSG_LOAD, w, sizeof w);
+    n = slow = 0;
+    all = work = waited = 0.0;
+    replayed = s_rb_replay_ms;
+}
+
+extern int psx_modrb_resim_unseen(void);
+static double s_rb_unseen_ms;
+static uint32_t s_rb_unseen;
 static void rb_step(PSXModPad pads[2], PSXModPad mine) {
     if (s_frame == 0 && !psx_modrb_enabled()) {
         for (uint32_t i = 0; i < STATES; ++i) s_states[i].tick = 0;
         psx_modrb_set_saved(rb_saved);
+        {
+            extern int (*g_psx_lite_ram_hole)(const uint8_t*, uint32_t*, uint32_t*);
+            s_big_ram = tj_ram_end() >= 0x80800000u;
+            g_psx_lite_ram_hole = env_on("TJ_ONLINE_WHOLE") ? NULL : free_middle;
+        }
         psx_modrb_enable(rb_loaded);
         s_rb_confirmed = 0;
         memset(s_used_tag, 0, sizeof s_used_tag);
         for (int s = 0; s < MAX_PLAYERS; ++s) { neutral(&s_last[s]); s_last_frame[s] = 0; }
+        s_in_calm = 0;
+        for (int i = 0; i < MAX_PLAYERS; ++i) s_early[i] = 0.0f;
+        for (int i = 0; i < s_npeers; ++i) s_peer[i].early = 0x5294u;      /* 1 all: neither early nor late, until told */
         s_rb_rollbacks = s_rb_deepest = s_rb_stalls = s_rb_guessed = s_rb_slowed = 0;
         s_rb_ahead_avg = 0.0f;
         memset(s_rbc_mine_f, 0, sizeof s_rbc_mine_f);
@@ -2257,12 +2628,29 @@ static void rb_step(PSXModPad pads[2], PSXModPad mine) {
             for (int i = 0; i < s_delay; i++) s_at[s][i % RING] = GetTickCount();
         say("rollback play, %d players (own buttons %d frames late, window %d frames)", s_slots, RB_LOCAL_DELAY, RB_WINDOW);
     }
+    {   /* test: this PC is so many ms late from the start, as one that loads for longer */
+        static int late = -1;
+        if (late < 0) { const char* v = getenv("TJ_ONLINE_LATE"); late = v ? atoi(v) : 0; }
+        if (late > 0 && s_frame == 2u && !psx_modrb_resimulating()) Sleep((DWORD)late);
+        /* test: and so many ms slower with every frame, as a weaker one */
+        extern void psx_mod_pacer_shift_ms(double ms);
+        static double slow = -1.0;
+        if (slow < 0.0) { const char* v = getenv("TJ_ONLINE_SLOW"); slow = v ? atof(v) : 0.0; }
+        if (slow > 0.0 && !psx_modrb_resimulating()) psx_mod_pacer_shift_ms(slow);
+    }
     const int resim = psx_modrb_resimulating();
     if (!resim && s_rb_replay_start > 0.0) {   /* a replay just ended */
         s_rb_replay_ms += rb_now_ms() - s_rb_replay_start;
         s_rb_replay_start = 0.0;
     }
+    {   /* the frames of a replay that nobody sees, apart: a long one is made of them */
+        static double t;
+        const double now = resim ? rb_now_ms() : 0.0;
+        if (t > 0.0 && resim) { s_rb_unseen_ms += now - t; s_rb_unseen++; }
+        t = resim && psx_modrb_resim_unseen() ? now : 0.0;
+    }
     if (resim) s_rb_replay_frames++;
+    else load_tick();
     if (!net_poll()) return;
     if (!resim) {   /* this player's buttons, fixed once sent */
         const uint32_t ahead = s_frame + (uint32_t)RB_LOCAL_DELAY;
@@ -2276,8 +2664,10 @@ static void rb_step(PSXModPad pads[2], PSXModPad mine) {
     }
     uint32_t bad = rb_confirm();
     /* too far ahead of what the others confirmed: wait, as lockstep does */
+    int stalled = 0;
     if (!resim && bad == 0xFFFFFFFFu && s_frame - s_rb_confirmed >= (uint32_t)RB_WINDOW) {
         s_rb_stalls++;
+        stalled = 1;
         if (!wait_remote(s_rb_confirmed)) return;
         bad = rb_confirm();
     }
@@ -2286,17 +2676,63 @@ static void rb_step(PSXModPad pads[2], PSXModPad mine) {
          * further past its confirmed frames is simply ahead in time: it gives
          * the slowest a little of each frame to catch up (otherwise it would
          * run into the window and stop in jolts). */
-        s_rb_ahead_avg = s_rb_ahead_avg * 0.9f + (float)(s_frame - s_rb_confirmed) * 0.1f;
+        /* (below 0: so many frames of the others' buttons are here early. Without it the one
+         * that waits for nothing said 0, the other 0.8, and nobody gave way: that one guessed
+         * every frame of the match) */
+        int now = (int)(s_frame - s_rb_confirmed);
+        if (!now) while (now > -8 && remote_ready(s_frame + (uint32_t)-now)) --now;
+        s_rb_ahead_avg = s_rb_ahead_avg * 0.9f + (float)now * 0.1f;
         float peer_ahead = 1e9f;
         for (int i = 0; i < s_npeers; ++i) if (s_peer[i].ahead < peer_ahead) peer_ahead = s_peer[i].ahead;
         if (!s_npeers) peer_ahead = s_rb_ahead_avg;
         float lead = (s_rb_ahead_avg - peer_ahead) * 0.5f;   /* frames */
+        {
+            float most = s_rb_ahead_avg, least = s_rb_ahead_avg;
+            for (int i = 0; i < s_npeers; ++i) { if (s_peer[i].ahead > most) most = s_peer[i].ahead; if (s_peer[i].ahead < least) least = s_peer[i].ahead; }
+            in_level(lead, most - least, stalled);
+        }
+        {   /* This PC's buttons leave s_rb_local frames late, which the player feels: no more of it than
+             * the others need to have them in time (they guess otherwise, and go back at every button).
+             * Judged in the match alone: while a level loads they are late for other reasons, and a
+             * frame added then stayed for the whole match. Each PC decides for its own, any time. */
+            static uint32_t since, calm, tight, bottom_at;
+            static int bottom;
+            for (int i = 0; i < s_slots; ++i) {
+                if (i == s_slot) continue;
+                int n = 0;
+                if (slot_ready(i, s_frame)) while (n < 8 && slot_ready(i, s_frame + (uint32_t)n)) ++n;
+                else while (n > -8 && s_frame > (uint32_t)(1 - n) && !slot_ready(i, s_frame - (uint32_t)(1 - n))) --n;
+                /* Down at once, up again slowly: what counts is the buttons that come late now and
+                 * then. The plain average hid them (2.8 frames early, so a frame less of margin, and
+                 * from there hundreds of rollbacks in a match where 3 frames gave a dozen). */
+                static int plain = -1;
+                if (plain < 0) plain = getenv("TJ_ONLINE_OLD_EARLY") != NULL;
+                const float k = plain ? 0.05f : (float)n < s_early[i] ? 0.25f : 0.01f;
+                s_early[i] += ((float)n - s_early[i]) * k;
+            }
+            if (s_frame < 60u) { since = calm = tight = 0; bottom = 2; bottom_at = 0; }
+            if (!in_match() || tj_ready_holding() || stalled) since = calm = tight = 0;
+            else if (++since >= 180u && since % 60u == 0u) {
+                const float early = early_own();
+                calm = early > 1.6f ? calm + 1u : 0u;
+                tight = early < 0.45f ? tight + 1u : 0u;
+                if (s_frame - bottom_at > 10800u) bottom = 2;
+                if (tight >= 2u && s_rb_local < RB_LOCAL_MOST) {
+                    ++s_rb_local; bottom = s_rb_local; bottom_at = s_frame; since = calm = tight = 0;      /* (no to and fro) */
+                    say("own buttons %d frames late from here (they came too late: %.1f)", s_rb_local, early);
+                } else if (calm >= (getenv("TJ_ONLINE_OLD_EARLY") ? 3u : 8u) && s_rb_local > bottom) {
+                    --s_rb_local; since = calm = tight = 0;
+                    say("own buttons %d frames late from here (they came early: %.1f)", s_rb_local, early);
+                }
+            }
+        }
         {   /* test: this PC believes it is so many frames further, outside a match */
             static float test = -1.0f;
             if (test < 0.0f) { const char* v = getenv("TJ_ONLINE_LEAD"); test = v ? (float)atof(v) : 0.0f; }
             if (test > 0.0f && !in_match()) lead = test;
         }
-        if (!in_match() && s_frame > 120u) {
+        const int start = s_in.on == 1 && !in_settled();      /* (nobody plays yet: at once, whatever the sound) */
+        if (!in_match() && s_frame > (start ? 20u : 120u)) {
             /* loading, the book, the menus: catch up (a still picture hides it), so a
              * match starts with the PCs together and needs no slowing while the players
              * move (a level takes each PC its own time to load). The sound is made with
@@ -2309,14 +2745,22 @@ static void rb_step(PSXModPad pads[2], PSXModPad mine) {
             int legacy = 1, rate;
             const int sound = psx_audio_out_stats(&fill, &target, &under, &over, &corr, &legacy, &rate) && !legacy;
             const double spare = sound ? fill - target * 0.6 : 16.0;
-            if (lead >= 1.0f && spare > 0.0) {
+            /* Far ahead (the other took longer to load) this PC runs into the window and waits there,
+             * which empties the sound for good: sparing it meant never giving way, and the menus went
+             * on in jolts until the match. Then once, whatever the sound: a third of a second. */
+            const int far_ahead = (lead >= 2.5f || start) && !getenv("TJ_ONLINE_OLD_MENU");
+            if (lead >= (start ? 0.6f : 1.0f) && (spare > 0.0 || far_ahead)) {
                 const double ms = lead > 2.0f ? 16.0 : (double)lead * 4.0;
-                psx_mod_pacer_shift_ms(ms < spare ? ms : spare);
+                psx_mod_pacer_shift_ms(ms < spare || far_ahead ? ms : spare);
                 s_rb_slowed++;
             }
-        } else if (lead >= 0.75f && s_frame > 120u) {
+        } else if (lead >= 0.4f && s_frame > 120u) {
             extern void psx_mod_pacer_shift_ms(double ms);
-            psx_mod_pacer_shift_ms(lead > 4.0f ? 2.0 : (double)lead * 0.5);   /* the frame cadence, half a ms per frame of lead */
+            /* half a ms per frame of lead; past two frames the other PC is not a little behind but too
+             * slow for full speed (4 ms short of a frame, 49 frames a second, in the user's match): with
+             * 2 ms at most this one ran into the window and stood still hundreds of times. Up to 8. */
+            double give = lead <= 2.0f ? (double)lead * 0.5 : 1.0 + ((double)lead - 2.0) * 1.5;
+            psx_mod_pacer_shift_ms(give > 8.0 ? 8.0 : give);
             s_rb_slowed++;
         }
     }
@@ -2325,7 +2769,8 @@ static void rb_step(PSXModPad pads[2], PSXModPad mine) {
         extern int g_tj_pass, tj_letters_waiting(void);
         static int s_redo_pass;          /* 2: the views of players 3 and 4 only, 3: the same, marks put back; 4, 5: the message's letters */
         if (s_redo < 0) { s_redo = env_on("TJ_ONLINE_REDO"); s_redo_pass = s_redo ? *getenv("TJ_ONLINE_REDO") - '1' : 0; }
-        if (s_redo && !resim && bad == 0xFFFFFFFFu && s_frame > 60u && in_match() && (s_redo_pass > 2 ? tj_letters_waiting() : s_redo_pass ? g_tj_pass : tj_busy_any())) {
+        if (s_redo_pass == 5 && !resim && bad == 0xFFFFFFFFu && s_frame > 70u) { static int deep; if (!deep) deep = env_on("TJ_ONLINE_DEEP") ? atoi(getenv("TJ_ONLINE_DEEP")) : 3; if (deep <= 3 || s_frame % 5u == 0u) bad = s_frame - 1u - s_frame / 5u % (uint32_t)deep; }      /* 6: every frame, one to three back */
+        else if (s_redo && s_redo_pass != 5 && !resim && bad == 0xFFFFFFFFu && s_frame > 60u && in_match() && (s_redo_pass > 2 ? tj_letters_waiting() : s_redo_pass ? g_tj_pass : tj_busy_any())) {
             static uint32_t n;
             bad = s_frame - 1u;
             say("test: frame %u done again (%u), extra views %d", bad, ++n, g_tj_pass);
@@ -2387,7 +2832,50 @@ static void rb_step(PSXModPad pads[2], PSXModPad mine) {
 
     /* the checksum of the game before frame f, sent once every frame below f
      * is confirmed (a replay through f computes it again) */
+    {   /* test (TJ_ONLINE_REDO=6): is a frame played again the same as it was? */
+        extern uint64_t psx_cycle_count;
+        static struct { uint32_t f; uint64_t cycles; uint32_t* ram; } was[8];
+        static int on = -1, said;
+        if (on < 0) on = env_on("TJ_ONLINE_REDO") && *getenv("TJ_ONLINE_REDO") == '6';
+        if (on && f > 60u) {
+            const uint32_t k = f % 8u, words = (0x80200000u - 0x80010000u) / 4u;
+            if (!was[k].ram) was[k].ram = (uint32_t*)calloc(words, 4u);
+            const uint32_t* now = (const uint32_t*)(memory_get_ram_ptr() + 0x10000u);
+            if (was[k].f == f && resim && said < 400) {
+                skip_list();
+                int n = 0;
+                for (uint32_t i = 0; i < words; ++i) if (now[i] != was[k].ram[i]) {
+                    const uint32_t a = 0x80010000u + 4u * i, to = skipped(a);
+                    if (to) { i = (to - 0x80010000u) / 4u - 1u; continue; }
+                    if (n++ < 12) fprintf(stdout, "REDO frame %u: %08X was %08X now %08X\n", f, a, was[k].ram[i], now[i]);
+                }
+                if (n || was[k].cycles != psx_cycle_count) { ++said; fprintf(stdout, "REDO frame %u (step %u, match %d, pause %u): %d words, cycles %lld\n", f, psx_mod_read_word(0x8006B104u), in_match(), psx_mod_read_word(0x8006A69Cu), n, (long long)(psx_cycle_count - was[k].cycles)); fflush(stdout); }
+            }
+            was[k].f = f; was[k].cycles = psx_cycle_count; memcpy(was[k].ram, now, words * 4u);
+        }
+    }
+    {   /* test (TJ_ONLINE_FRAMES): a line for every frame, the last one of each frame counts */
+        static int on = -1;
+        static FILE* ff;
+        if (on < 0) on = env_on("TJ_ONLINE_FRAMES");
+        if (on && f) {
+            extern uint64_t psx_cycle_count;
+            extern uint32_t interrupts_get_cycles_since_vblank(void);
+            if (!ff) { char path[64]; snprintf(path, sizeof path, "online_frames_%s_p%d.txt", getenv("TJ_ONLINE_FRAMES"), s_slot + 1); ff = fopen(path, "w"); }
+            if (ff) {
+                fprintf(ff, "%u %llu %u %u %u %u %u %08X %08X %d %d", f, (unsigned long long)psx_cycle_count, interrupts_get_cycles_since_vblank(),
+                        psx_mod_read_word(0x80033898u), psx_mod_read_word(0x8002AFA4u), psx_mod_read_word(0x8002AB70u), psx_mod_read_word(0x8006B104u),
+                        f > 1500u ? rb_crc() : 0u, psx_mod_read_word(0x8006A69Cu), in_match(), resim);
+                for (int i = 0; i < s_slots; ++i) fprintf(ff, " %04X", all[i].buttons);
+                parts_line(ff);
+                fprintf(ff, "\n");
+                if (f % 60u == 0u) fflush(ff);
+            }
+        }
+    }
     if (f && f % CHECK_EVERY == 0) {
+        LARGE_INTEGER t0, t1, hz;
+        QueryPerformanceCounter(&t0);
         if (env_on("TJ_ONLINE_DUMP")) {   /* test: the RAM of each check (a replay writes it again) */
             char path[96];
             snprintf(path, sizeof path, "online_ram_p%d_%u.bin", s_slot + 1, f);
@@ -2402,38 +2890,58 @@ static void rb_step(PSXModPad pads[2], PSXModPad mine) {
             if (!s_rb_keep[k]) s_rb_keep[k] = (uint32_t*)malloc(RB_KEEP_WORDS * 4u);
             if (s_rb_keep[k]) {
                 const uint32_t top = CHECK_END;
-                for (uint32_t w = 0; w < RB_KEEP_WORDS; ++w) s_rb_keep[k][w] = 0x80010000u + w * 4u < top ? psx_mod_read_word(0x80010000u + w * 4u) : 0u;
+                if (top < CHECK_TOP) memset(s_rb_keep[k], 0, RB_KEEP_WORDS * 4u);
+                memcpy(s_rb_keep[k], memory_get_ram_ptr() + 0x10000u, top - 0x80010000u);
                 s_rb_keep_f[k] = f;
             }
         }
         s_rbc_mine[(f / CHECK_EVERY) % 8u] = rb_crc();
+        s_rbm_mine[(f / CHECK_EVERY) % 8u] = in_match() ? rb_crc_match() : s_rbc_mine[(f / CHECK_EVERY) % 8u];
         s_rbc_mine_f[(f / CHECK_EVERY) % 8u] = f;
+        QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&hz);
+        s_check_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)hz.QuadPart;
     }
     {
         const uint32_t next = s_rbc_sent + CHECK_EVERY;
         const uint32_t i = (next / CHECK_EVERY) % 8u;
         if (!resim && s_rbc_mine_f[i] == next && s_rb_confirmed >= next) {
-            uint32_t body[2] = { next, s_rbc_mine[i] };
+            uint32_t body[3] = { next, s_rbc_mine[i], s_rbm_mine[i] };
             send_msg_all(MSG_CHECK, body, sizeof body);
             s_rbc_sent = next;
             for (int k = 0; k < s_npeers; ++k) rb_check_compare(&s_peer[k], next);
         }
     }
+    {   /* what the graphics chip was sent that is no command: a list of drawings not as it should be */
+        static uint32_t told;
+        Gp0Undefined u;
+        const uint32_t n = gpu_gp0_undefined(0, &u);
+        if (n != told) {
+            if (told < 50u || n / 1000u != told / 1000u)
+                say("graphics: %u words that are no command (the last: %08X at %08X, after a %02X), frame %u%s", n, u.word, u.addr, u.opcode_before, f, resim ? ", in a replay" : "");
+            told = n;
+        }
+    }
     if (!resim && f && f % 600u == 0u) {
         float peer_ahead = 0.0f;
-        for (int i = 0; i < s_npeers; ++i) if (s_peer[i].ahead > peer_ahead) peer_ahead = s_peer[i].ahead;
+        for (int i = 0; i < s_npeers; ++i) if (!i || s_peer[i].ahead > peer_ahead) peer_ahead = s_peer[i].ahead;
         if (s_rb_inside) say("rollback: %u of them in the middle of a drawing of ours", s_rb_inside);
+        if (in_match()) say("the match is at step %u", psx_mod_read_word(0x8006B104u));
         say("rollback: %u rollbacks so far (deepest %u frames), %u frames guessed, %u waits, %u frames slowed; %.1f frames ahead of the confirmed ones (others up to %.1f)",
             s_rb_rollbacks, s_rb_deepest, s_rb_guessed, s_rb_stalls, s_rb_slowed, s_rb_ahead_avg, peer_ahead);
         PsxModRbStats st;
         psx_modrb_get_stats(&st);
-        say("rollback cost: snapshot %.2f ms each, rewind %.2f ms, replay %.2f ms per frame replayed",
+        {
+            uint32_t lo = 0, hi = 0;
+            if (free_middle(memory_get_ram_ptr(), &lo, &hi)) say("rollback: %u KB of free memory left out of every copy", (hi - lo) / 1024u);
+        }
+        say("rollback cost: check %.2f ms, snapshot %.2f ms each, rewind %.2f ms, replay %.2f ms per frame replayed (%.2f where nobody sees it, %u of %u)", s_check_ms,
             st.saves ? st.save_ms / (double)st.saves : 0.0, st.loads ? st.load_ms / (double)st.loads : 0.0,
-            s_rb_replay_frames ? s_rb_replay_ms / (double)s_rb_replay_frames : 0.0);
+            s_rb_replay_frames ? s_rb_replay_ms / (double)s_rb_replay_frames : 0.0,
+            s_rb_unseen ? s_rb_unseen_ms / (double)s_rb_unseen : 0.0, s_rb_unseen, s_rb_replay_frames);
     }
     s_frame++;
     test_ko();
-    test_arm(); test_say();
+    test_arm(); test_rubbish(); test_say();
     test_split();
 }
 #endif
@@ -2443,8 +2951,9 @@ static void online_pads(PSXModPad pads[2]) {
     take_request();
     if (!psx_modrb_resimulating()) ui_tick();
     if (s_view >= 0 && session_on() && in_match()) {   /* the own view: Jerry's is the upper one, whoever moves him */
-        const int v = g_tj_four.n > 2 ? me() : (me() & 1) ^ tj_cast_swapped();
-        if (v != s_view) { s_view = v; view_session(1); }
+        const int v = g_tj_four.n > 2 ? tj_watch_view(me()) : (me() & 1) ^ tj_cast_swapped();
+        s_view_next = v;                               /* (3 and 4: with the next picture, and shown with its list, tj_online_list_view) */
+        if (v != s_view && g_tj_four.n < 3) { s_view = v; view_session(1); }
     }
     if (g_tj_pauser >= 2 && !session_on()) {           /* here too: who paused moves the pause */
         if (!psx_mod_read_player_pad(g_tj_pauser, &pads[1])) neutral(&pads[1]);
@@ -2475,6 +2984,8 @@ static void online_pads(PSXModPad pads[2]) {
             else if (psx_mod_read_word(MENU_CODE_AT) == MENU_CODE && !main_menu_shown()) pads[0].buttons = (uint16_t)~0x1000u;
         }
     }
+    if (!session_on() && in_match() && !psx_modrb_resimulating())
+        for (int i = 0; i < 2; ++i) pads[i].buttons = (uint16_t)~tj_quick(i, (uint16_t)~pads[i].buttons);
     /* this PC's player: the pad on port 1 */
     PSXModPad mine = pads[0];
     mine.connected = 1;
@@ -2483,20 +2994,40 @@ static void online_pads(PSXModPad pads[2]) {
         static uint32_t s_n, s_r = 12345u;
         static uint16_t s_b;
         if (s_autopad < 0) s_autopad = env_on("TJ_ONLINE_AUTOPAD") ? atoi(getenv("TJ_ONLINE_AUTOPAD")) : 0;
+        if ((s_autopad == 1 || s_autopad == 4) && s_state != ST_PLAY && !main_menu_shown())        /* past the films, up to the menu */
+            pads[0].buttons = s_ui_frame % 40u < 5u ? (uint16_t)~(s_ui_frame % 80u < 40u ? 0x0008u : BTN_CROSS) : 0xFFFFu;
         if (s_autopad && s_state == ST_PLAY && !psx_modrb_resimulating()) {
-            if (s_n++ % (s_autopad == 3 ? 90u : 20u) == 0u) {   /* 3: long walks, through the doors */
+            if (s_n++ % (s_autopad == 3 ? 90u : env_on("TJ_ONLINE_BUSY") ? 5u : 20u) == 0u) {   /* 3: long walks, through the doors */
                 static const uint16_t k[] = { 0x10u, 0x20u, 0x40u, 0x80u, 0x30u, 0x60u, 0xC0u, 0x90u };
                 s_r = s_r * 1103515245u + 12345u + (uint32_t)s_slot;
                 s_b = k[(s_r >> 16) & 7u];
                 if (((s_r >> 20) & 3u) == 0u) s_b |= ((s_r >> 22) & 1u) ? 0x4000u : 0x8000u;
             }
-            /* menus and the book: Cross now and then */
-            if (in_match()) { mine.buttons = (uint16_t)~s_b; mine.analog = 0; }
-            else if (s_autopad == 1) mine.buttons = !s_slot && s_n % 60u < 6u && !main_menu_shown() ? (uint16_t)~BTN_CROSS : 0xFFFFu;
+            /* menus and the book: Cross now and then; the wait before a match too */
+            if ((in_match() && tj_ready_holding()) || s_in.on == 1) mine.buttons = s_n % 200u < 6u ? (uint16_t)~BTN_CROSS : 0xFFFFu;
+            else if (in_match()) { if (s_autopad != 4) { mine.buttons = (uint16_t)~s_b; mine.analog = 0; } }      /* 4: only the menus */
+            else if (s_autopad == 1 || s_autopad == 4) mine.buttons = s_n % 60u < 6u && !main_menu_shown() ? (uint16_t)~BTN_CROSS : 0xFFFFu;   /* ready, both */
+            if (!in_match() && env_on("TJ_ONLINE_LIFE") && tj_four_page_shown()) {     /* test: another character, down, less health, each his own */
+                static uint32_t s_life;
+                const uint32_t f = s_life++;
+                if (f < 260u) mine.buttons = f < 90u && f >= 40u ? (uint16_t)~0x0020u : f >= 110u && f < 120u ? (uint16_t)~BTN_DOWN : f >= 140u && f < 160u + 20u * (uint32_t)s_slot ? (uint16_t)~0x0080u : 0xFFFFu;
+            }
+            if (in_match() && !tj_ready_holding() && env_on("TJ_ONLINE_AGAIN")) {      /* test: every 900 frames the pause, its last line, X */
+                static uint32_t s_at;
+                const uint32_t f = s_at++ % 900u;
+                if (f >= 560u && f < 800u) mine.buttons = f - 600u < 6u ? 0xFFF7u : f - 660u < 6u ? (uint16_t)~BTN_UP : f - 720u < 6u ? (uint16_t)~BTN_CROSS : 0xFFFFu;
+            }
             if (s_autopad == 3 && s_r >> 4 && (s_n / 7u + (uint32_t)s_slot) & 1u) mine.buttons &= (uint16_t)~0x0001u;   /* SELECT on and off, loading too: rollbacks */
         }
     }
+    if (!psx_modrb_resimulating()) tj_watch_pad(s_state == ST_PLAY && in_match() ? me() : -1, &mine);
+    if (s_state == ST_PLAY && s_in.on == 1 && !psx_modrb_resimulating()) {      /* Triangle: out of it again */
+        static int s_up;
+        if (mine.buttons & BTN_TRIANGLE) s_up = 1; else if (s_up) { s_up = 0; tj_online_cancel(); }
+    }
+    if (s_state == ST_PLAY && s_in.on == 1 && !in_settled()) mine.buttons |= BTN_CROSS;
     if (!psx_modrb_resimulating()) tj_settings_pad(&mine);
+    if (s_state == ST_PLAY && in_match() && !psx_modrb_resimulating()) mine.buttons = (uint16_t)~tj_ready_pad(tj_quick(me(), (uint16_t)~mine.buttons));
     if (s_state == ST_PLAY && !psx_modrb_resimulating()) {
         /* The games differ (a check did not match): both go on from the
          * host's game, sent again -- a moment's pause instead of two
@@ -2576,7 +3107,8 @@ static void online_pads(PSXModPad pads[2]) {
             memcpy(m, &own, 4);
             memcpy(m + 4, &pk, 4);
             memcpy(m + 8u + pk, data, size);
-            ok = send_msg_all(MSG_STATE, m, (uint32_t)(8u + pk + size));
+            s_in_total = (uint32_t)(8u + pk + size);
+            ok = send_msg_all(MSG_STATE, m, s_in_total);
         }
         free(m);
         if (!ok) { free(data); close_all(1, "could not send the state"); return; }
@@ -2655,8 +3187,12 @@ static void online_pads(PSXModPad pads[2]) {
      * with every player's buttons of frame (neutral before the delay) */
     if (s_frame == 0 && !(s_rb && psx_modrb_enabled())) {
         if (s_rb) {
-            const int want = s_ping_delay - 1;
-            s_rb_local = want < 2 ? 2 : want > 4 ? 4 : want;
+            const int want = s_ping_delay - 1, least = want < 2 ? 2 : want > 4 ? 4 : want;
+            /* (the host's game sent again in the same session: what this PC learnt stays. Back at the
+             * least, everybody guessed and played frames again for half a minute) */
+            if (!s_local_learnt || s_rb_local < least) s_rb_local = least;
+            if (getenv("TJ_ONLINE_LOCAL")) s_rb_local = atoi(getenv("TJ_ONLINE_LOCAL"));      /* test: from so many */
+            s_local_learnt = 1;
             s_delay = s_rb_local;
         }
         memset(s_have, 0, sizeof s_have);
@@ -2757,7 +3293,7 @@ static void online_pads(PSXModPad pads[2]) {
     }
     s_frame++;
     test_ko();
-    test_arm(); test_say();
+    test_arm(); test_rubbish(); test_say();
     test_split();
 }
 #endif
@@ -2847,20 +3383,24 @@ void tj_online_search_stop(void) {
  * area: rows 10-118 and 119-228 of buffers 240 lines apart. */
 static const int k_view_rows[2][3] = { {10, 118, 10}, {119, 228, 120} };   /* (first, last, its line 0) */
 #define VIEW_LINE0  65              /* where the line 0 of the only view shown goes: the middle */
-static void view_session(int on) {
-    if (!on || s_view < 0) {
+static int s_view_drawn = -1;        /* the view of the list the GPU has: a picture or two after s_view */
+static void view_show(int view) {
+    s_view_drawn = view;
+    if (view < 0) {
         psx_mod_set_hidden_area(-1, -1);
         psx_mod_set_hidden_line(-1);
         psx_mod_set_area_remap(-1, -1, -1, -1, 0);
         return;
     }
-    const int row = g_tj_four.n > 2 ? s_view >> 1 : s_view & 1;
+    const int row = g_tj_four.n > 2 ? view >> 1 : view & 1;
     const int *own = k_view_rows[row], *other = k_view_rows[row ^ 1];
     psx_mod_set_area_pitch(240);
     psx_mod_set_hidden_area(other[0], other[1]);
     psx_mod_set_hidden_line(119);   /* the line between the views (with the countdown's letters) */
     psx_mod_set_area_remap(own[0], own[1], own[0] + VIEW_LINE0 - own[2], own[1] + VIEW_LINE0 - own[2], VIEW_LINE0 - own[2]);
 }
+
+static void view_session(int on) { view_show(on ? s_view : -1); }
 
 /* The other player's health (portrait and bar, drawn in its hidden view; x
  * in the game's 512-wide HUD):
@@ -2937,9 +3477,68 @@ static void online_activate(void) {
 }
 
 int tj_online_playing(void) { return s_state == ST_PLAY; }
+/* is it this PC's player who has pressed one of these, of the buttons the game sees now? */
+int tj_online_own_pressed(uint32_t mask) {
+    int own = 0;
+    for (uint32_t k = 1; k < 10u && k <= s_frame; ++k)
+        own |= s_have[s_slot][(s_frame - k) % RING] == s_frame - k + 1u && (~s_pad[s_slot][(s_frame - k) % RING].buttons & mask);
+    return own && !psx_modrb_resimulating();
+}
+int tj_online_players(void) { return s_slots; }
+/* what is there to see of a session's start; the percentages are -1 where this PC cannot know */
+int tj_start_still(void) { return s_state == ST_PLAY && s_in.on == 1 && s_in.still; }
+int tj_start_shown(TjReady* o) {
+    memset(o, 0, sizeof *o);
+    if (in_match() || !session_on()) { s_in_here = 0; return 0; }
+    for (int i = 0; i < 4; ++i) o->percent[i] = -1;
+    const int host = s_role == ROLE_HOST, own = me();
+    if (s_state == ST_PLAY) {
+        if (s_in.on != 1) return 0;
+        for (int i = 0; i < s_slots; ++i)
+            for (uint32_t k = 0; k < RING; ++k) if (s_have[i][k]) { s_in_here |= 1 << i; break; }
+        s_in_here |= 1 << own;
+        o->all = in_settled();
+        for (int i = 0; i < s_slots; ++i) {
+            o->percent[i] = s_in_here >> i & 1 && (o->all || i == own) ? 100 : 99;
+            if (o->percent[i] < 100 && !tj_online_lost(i)) o->all = 0;
+        }
+        return 1;
+    }
+    s_in_here = 0;
+    if (s_epoch > 1u) return 0;
+    if (host) {
+        if (s_state != ST_SAVE && s_state != ST_SEND && s_state != ST_DRAIN && s_state != ST_RELOAD) return 0;
+        o->percent[own] = 100;
+        for (int i = 0; i < s_npeers; ++i) {
+            const Peer* p = &s_peer[i];
+            const double left = (double)(p->tx_len - p->tx_off), all = s_in_total ? (double)s_in_total : 1.0;
+            const int got = s_state == ST_RELOAD ? 99 : s_state != ST_DRAIN ? 0 : (int)(99.0 * (1.0 - left / all));
+            if (p->slot > 0 && p->slot < 4) o->percent[p->slot] = got < 0 ? 0 : got > 99 ? 99 : got;
+        }
+        return 1;
+    }
+    if (s_state != ST_LOAD) return 0;
+    const Peer* h = &s_peer[0];
+    uint32_t type = 0, len = 0;
+    if (h->rx_len >= 8u) { memcpy(&type, h->rx, 4); memcpy(&len, h->rx + 4, 4); }
+    if (!s_join_loading && type != MSG_STATE) return 0;       /* still in the room */
+    o->percent[0] = 100;
+    o->percent[own] = s_join_loading ? 99 : (int)(99.0 * (double)(h->rx_len - 8u) / (len ? (double)len : 1.0));
+    if (o->percent[own] > 99) o->percent[own] = 99;
+    return 1;
+}
+int tj_online_cast(void) { return s_cast_same; }
 int tj_online_session(void) { return s_state == ST_PLAY || s_state == ST_RELOAD || (s_state == ST_LOAD && s_join_loading); }
 int tj_online_slot(void) { return me(); }
 int tj_online_view(void) { return s_view; }
+int tj_online_split(void) { return s_view < 0; }
+int tj_online_own(void) { return session_on() ? me() : -1; }
+void tj_online_picture(void) { if (s_view >= 0 && s_view_next >= 0 && session_on() && in_match() && g_tj_four.n > 2) s_view = s_view_next; }
+void tj_online_list_view(int view) { if (view != s_view_drawn) view_show(view); }
+void tj_online_whole_picture(int on) {
+    static int was = -1;
+    if (on) { was = s_view_drawn; view_show(-1); } else view_show(was);
+}
 int tj_online_page(void) { return s_ui != UI_IDLE || s_mu.page; }
 int tj_online_lost(int player) { return s_state == ST_PLAY && s_lost.mask >> player & 1; }
 int tj_online_pad(int player, PSXModPad* out) {
@@ -2954,6 +3553,7 @@ void tj_online_name(int player, char* out, size_t cap) {
 }
 
 PSX_MOD_CONSTRUCTOR(psx_register_tomjerry_online_plugin) {
+    tj_state_add_local(&s_view, sizeof s_view, NULL, NULL);      /* (tomjerry_watch.c) */
     psx_mod_option_live(PACKAGE, "online", "resync");
     InitializeCriticalSection(&s_req_lock);
     const char* v;
@@ -2964,6 +3564,7 @@ PSX_MOD_CONSTRUCTOR(psx_register_tomjerry_online_plugin) {
     (void)psx_mod_register_activation_plugin("tomjerry.online", online_activate);
     tj_state_add_more(&s_mu, sizeof s_mu);
     tj_state_add_more(&s_order, sizeof s_order);
+    tj_state_add_more(&s_in, sizeof s_in);
     tj_state_add_more(&s_lost, sizeof s_lost);
     tj_state_add_more(s_extra, sizeof s_extra);
     psx_mod_set_state_hook(state_hook);
@@ -2971,14 +3572,25 @@ PSX_MOD_CONSTRUCTOR(psx_register_tomjerry_online_plugin) {
     (void)psx_mod_register_function_filter_plugin("tomjerry.online", FN_TEXT, text_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.online", FN_BANNER, banner_filter);
     (void)psx_mod_register_function_filter_plugin("tomjerry.online", FN_MOVE, move_filter);
+    tj_state_add_more(&s_menu, sizeof s_menu);
     (void)psx_mod_register_function_filter_plugin("tomjerry.online", FN_ACTION, action_filter);
 }
 #else
 int g_tj_word_view = -1;
 int tj_online_playing(void) { return 0; }
+int tj_online_own_pressed(uint32_t mask) { (void)mask; return 0; }
+int tj_online_players(void) { return 2; }
+int tj_start_shown(TjReady* o) { (void)o; return 0; }
+int tj_start_still(void) { return 0; }
+int tj_online_cast(void) { return 0; }
 int tj_online_session(void) { return 0; }
 int tj_online_slot(void) { return 0; }
 int tj_online_view(void) { return -1; }
+int tj_online_split(void) { return 1; }
+int tj_online_own(void) { return -1; }
+void tj_online_whole_picture(int on) { (void)on; }
+void tj_online_list_view(int view) { (void)view; }
+void tj_online_picture(void) {}
 int tj_online_page(void) { return 0; }
 int tj_online_lost(int player) { (void)player; return 0; }
 int tj_online_pad(int player, PSXModPad* out) { (void)player; (void)out; return 0; }

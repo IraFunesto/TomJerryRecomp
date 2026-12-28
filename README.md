@@ -46,8 +46,8 @@ view, not a stretched picture:
   floor, which the original only built for a 4:3 window around the camera;
 - the HUD (portraits, health bars, button prompts) is anchored to the corners
   of the wide screen, in both split-screen views;
-- the split-screen separator, the pause menu, LOADING screens and menus are
-  handled cleanly: no leftover images at the sides, menus stay 4:3.
+- the menus, the opening pictures, the film, LOADING and the level book fill the
+  window too, up to 32:9: their drawings go on past the original edges.
 
 **HUD size** — 100 / 85 / 75 / 65 % (default 75 %): the low-resolution HUD art
 is drawn smaller so it looks sharper next to the high-resolution game. Where
@@ -59,8 +59,16 @@ the button icons of PlayStation, Xbox or Nintendo Switch.
 teams, in every level. On the TWO PLAYER page L1/R1 change the number of
 players, L2/R2 the rule, Cross picks a character and Square its costume.
 
-**Other characters** — Quackers, Spike and Toodles are playable, with their own
-bodies, and there are 19 costumes among the five characters.
+**Other characters** — Quackers, Spike, Toodles, Uncle Pecos, Peep and Tiny are
+playable, with their own bodies, and there are 19 costumes besides.
+
+**House and objects in high detail** — the *detailed rooms* download of the release
+page goes into `tj_data` (you get `tj_data/ROOMS`): new models, with light and
+shadows, for the rooms, the furniture, the traps and what one throws. The option
+"House and objects" goes back to the originals at any time.
+
+**Language** — the launcher's *Language* option starts the game in one of its seven
+languages and leaves the language page out.
 
 **High-definition textures** — the *HD textures* download of the
 [release page](https://github.com/IraFunesto/TomJerryRecomp/releases/latest) goes
@@ -88,7 +96,8 @@ make it run twice as fast.
 **Online play** — for 2 to 4 players. *Online* in the game's own main menu: host a match, or join
 one found on the local network or by address. The host can hide the rival's
 view: each player then sees only their own, in the middle of the screen, and
-has to find the other. If a player leaves or the connection drops, the other
+has to find the other. Who is knocked out watches the others, or the whole level
+from above. If a player leaves or the connection drops, the other
 one goes back to the menu with a message. All need the same version, frame rate
 and level files; everything else is each PC's own. Over the internet the host's port 27470 (TCP and UDP) must
 be reachable.
@@ -200,8 +209,8 @@ filtering, save states, controller rumble.
 3. Select your own disc (.cue/.bin) and follow the **Generate & rebuild**
    wizard: the game is compiled on your PC.
 4. Play. The launcher's Mods page, or OPTIONS in the game, has the settings.
-5. If you like, add the downloads of the release page: the HD textures into
-   `tj_data`, the level *The Villa* into `tj_data/RESOURCE/LEVELS`.
+5. If you like, add the downloads of the release page: the HD textures and the
+   detailed rooms into `tj_data`, the level *The Villa* into `tj_data/RESOURCE/LEVELS`.
 
 The download contains no game data and no Sony BIOS; OpenBIOS (MIT-licensed)
 is used when you do not provide your own.

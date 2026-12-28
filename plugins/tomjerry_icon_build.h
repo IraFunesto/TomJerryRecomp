@@ -254,11 +254,31 @@ static const struct { const IcShape* s; int n; float top[2]; } k_ic_hat[OUT_END 
     {k_ic_musket_t, (int)CB_N(k_ic_musket_t), {38, 6}}, {NULL, 0, {0, 0}}, {k_ic_holiday, (int)CB_N(k_ic_holiday), {38, 6}}, {k_ic_cowboy, (int)CB_N(k_ic_cowboy), {38, 6}},
     {k_ic_sheriff, (int)CB_N(k_ic_sheriff), {0, 0}}, {k_ic_devil, (int)CB_N(k_ic_devil), {0, 0}}, {k_ic_skier, (int)CB_N(k_ic_skier), {0, 0}}, {k_ic_pilot, (int)CB_N(k_ic_pilot), {0, 0}},
     {k_ic_beach, (int)CB_N(k_ic_beach), {0, 0}}, {k_ic_explorer, (int)CB_N(k_ic_explorer), {0, 0}}, {k_ic_gala, (int)CB_N(k_ic_gala), {0, 0}}};
+#ifdef TOMJERRY_MORE_H
+#ifdef WO_PERSONAL
+#include "tomjerry_wotw_icons.h"
+#else
+#include "tomjerry_more_icons.h"
+#endif
+#endif
 /* all the shapes of Quackers', Spike's or Toodles' face, dressed or not */
 static const IcShape* ic_parts(int who, int* n) {
     static const struct { const IcShape* s; int n; } k[4] = {
         {NULL, 0}, {k_ic_duck, (int)CB_N(k_ic_duck)}, {k_ic_spike, (int)CB_N(k_ic_spike)}, {k_ic_toodles, (int)CB_N(k_ic_toodles)}};
     static IcShape all[96];
+#ifdef TOMJERRY_MORE_H
+    if (wo_is(who)) {
+        const int c = wo_face(who);
+        *n = k_ic_more[c].n;
+        memcpy(all, k_ic_more[c].s, sizeof *all * (size_t)*n);
+        for (int i = 0; (who - CAST_MORE) & 1 && i < *n; ++i) for (int k = 0; k < 5 && k_ic_second[c][k][0]; ++k) {
+            const int32_t from = k_ic_second[c][k][0], to = k_ic_second[c][k][1];
+            if (k_ic_more[c].s[i].fill == from) all[i].fill = to;
+            if (k_ic_more[c].s[i].line == from) all[i].line = to;
+        }
+        return all;
+    }
+#endif
     const int b = cb_base(who);
     *n = k[b].n;
     if (!cb_outfit(who)) return k[b].s;
@@ -373,15 +393,27 @@ static IcPlace ic_place(int who, int frame, int large, float plaster[2], float b
         {{54.0f, 65.1f}, {55.1f, 28.0f}, {7.0f, 1.0f, 99.0f, 84.0f}}};
     IcPlace at = {0, 0, 1, 1};
     who = cb_base(who);
+    const float *b = who < 4 ? k[who].box : NULL, *pl = who < 4 ? k[who].plaster : NULL, *bu = who < 4 ? k[who].bump : NULL;
+#ifdef TOMJERRY_MORE_H
+    const int turned = wo_is(who) && !wo_tom(who);
+    if (wo_is(who)) {
+        const int c = wo_face(who);
+        const float* l = k_ic_more[c].large;
+        b = k_ic_more[c].box; pl = k_ic_more[c].plaster; bu = k_ic_more[c].bump;
+        at = (IcPlace){l[0], l[1], l[2], l[3]};
+    }
+#endif
     if (!large) {
-        const float* b = k[who].box;
         at.sy = (float)CB_FACE_H / (b[3] - b[1]);
         at.sx = at.sy * 1.18f;                      /* (the game's small ones are a little wider too) */
         if (at.sx * (b[2] - b[0]) > (float)CB_FACE_W) at.sx = (float)CB_FACE_W / (b[2] - b[0]);
         at.ox = ((float)CB_FACE_W - at.sx * (b[0] + b[2])) / 2.0f; at.oy = -at.sy * b[1];
         if (frame & 1) { at.oy += (float)CB_FACE_H * 0.05f; at.sy *= 0.95f; }      /* a wince draws the head in */
     }
-    memcpy(plaster, k[who].plaster, sizeof(float) * 2); memcpy(bump, k[who].bump, sizeof(float) * 2);
+#ifdef TOMJERRY_MORE_H
+    if (turned) { at.ox = (float)(large ? CB_PIC : CB_FACE_W) - at.ox; at.sx = -at.sx; }      /* Jerry's side looks to the right */
+#endif
+    memcpy(plaster, pl, sizeof(float) * 2); memcpy(bump, bu, sizeof(float) * 2);
     return at;
 }
 /* a whole face of Quackers, Spike or Toodles */
@@ -445,7 +477,11 @@ static void ic_portrait(CbPortrait* o, const uint8_t* sheet, int who) {
     static uint16_t pic[CB_PIC][CB_PIC];
     static float a[CB_PIC * CB_PIC * 4];
     static const uint16_t k_ring[2] = {0x02FF, 0x7E00}, k_in[2] = {0x7E00, 0x03BE}, k_navy = 0x2080, k_line = 0x8421;
-    const int role = cb_outfit(who) ? cb_outfit_tom(who) : who != CAST_QUACKERS, over = cb_base(who) == CAST_OWN;      /* over the game's picture */
+    int role = cb_outfit(who) ? cb_outfit_tom(who) : who != CAST_QUACKERS;
+#ifdef TOMJERRY_MORE_H
+    if (wo_is(who)) role = wo_tom(who);
+#endif
+    const int over = cb_base(who) == CAST_OWN;      /* over the game's picture */
     cb_portrait_read(&was, sheet, role);
     if (over) {
         for (int i = 0; i < CB_PIC * CB_PIC; ++i) {

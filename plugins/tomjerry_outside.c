@@ -31,6 +31,7 @@
 #define PIXEL     0.625f             /* 512 x 240 on 4:3: a pixel's width / height */
 #define MARKED    86u                /* the picture round the pocket chosen */
 
+extern int tj_wide_pictures(PSXModWindowPicture* out, int room, int ww, int wh, const int rect[4]);   /* tomjerry_wide.c */
 extern const char* tj_data_folder(void);      /* tomjerry_disc_files.c */
 static uint32_t rw(uint32_t a) { return psx_mod_read_word(a); }
 static uint32_t rh(uint32_t a) { return psx_mod_read_half(a); }
@@ -68,7 +69,26 @@ typedef struct { uint32_t* p; int w, h; } Canvas;
 static uint32_t s_tex[TEX_MAX];      /* the picture to lay: s_tw x s_th; s_fine: high definition */
 static int s_tw, s_th, s_fine;
 /* what a picture is read from before the game runs: its files (NULL: its memory) */
-static struct { uint8_t *inf, *letters; uint16_t* vram; uint32_t pictures; } s_file;
+static struct { uint8_t *inf, *ovl, *letters; uint16_t* vram; uint32_t pictures; size_t size; } s_file;
+#define OVERLAY   0x8003BD40u        /* where GAME.OVL goes */
+#define ACCENTS   0x8003D228u        /* the code for the letters from 150 on, as tj_letter_picture has it */
+static uint32_t file_word(uint32_t a) {
+    uint32_t w = 0;
+    if (a >= OVERLAY && a - OVERLAY + 4u <= s_file.size) memcpy(&w, s_file.ovl + (a - OVERLAY), 4);
+    return w;
+}
+static uint32_t letter_picture(uint32_t c) {
+    if (!s_file.letters) return tj_letter_picture((int)c);
+    if (c == 0xC0u || c == 0xC8u) ++c;
+    if (c >= 150u && c < 253u) {
+        const uint32_t at = file_word(ACCENTS + 4u * (c - 150u));
+        uint32_t op = file_word(at);
+        if (op >> 26 == 2u) op = file_word(at + 4u);
+        if (op >> 16 == 0x2412u) return op & 0xFFFFu;
+    }
+    if (c >= 'a' && c <= 'z') c -= 32u;
+    return s_file.letters[c & 255u] + 155u;
+}
 static void half_size(void) {        /* what is seen counts, not what is behind the holes */
     const int w = s_tw / 2, h = s_th / 2;
     for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
@@ -181,7 +201,7 @@ static void words(Canvas* c, const char* t, float middle, float y, float w, floa
     float x = middle - (float)strlen(t) * w / 2.0f;
     for (const uint8_t* s = (const uint8_t*)t; *s; ++s, x += w) {
         int tw, th;
-        const uint32_t pic = s_file.letters ? s_file.letters[*s] + 155u : tj_letter_picture(*s);
+        const uint32_t pic = letter_picture(*s);
         if (*s == ' ' || !picture(pic, 0, &tw, &th)) continue;
         for (int k = 0; k < 9; ++k) if (k != 4) blit(c, x + h * 0.09f * (float)(k % 3 - 1), y + h * 0.09f * (float)(k / 3 - 1), w, h, 0, 1.0f);
         picture(pic, rgb, &tw, &th);
@@ -190,7 +210,7 @@ static void words(Canvas* c, const char* t, float middle, float y, float w, floa
 }
 
 /* ---- the pictures laid on the window -------------------------------------------- */
-enum { FACE, BUTTONS, MESSAGE, POWERS, WHEEL, KINDS };
+enum { FACE, BUTTONS, MESSAGE, POWERS, WHEEL, WAIT, KINDS };
 typedef struct { uint32_t* px[2]; size_t cap[2]; int now, on; uint64_t key; PSXModWindowPicture out; } Laid;
 static Laid s_laid[4][KINDS];
 static int s_ww, s_wh, s_rect[4];
@@ -228,11 +248,11 @@ static int lay(Laid* l, uint64_t key, float x, float y, float w, float h, Canvas
     return 1;
 }
 static int laid_hook(PSXModWindowPicture* out, int ww, int wh, const int rect[4]) {
-    int n = 0;
+    int n = tj_wide_pictures(out, 5, ww, wh, rect);     /* the menus' sides, under the rest */
     s_ww = ww; s_wh = wh;
     memcpy(s_rect, rect, sizeof s_rect);
     for (int k = 0; k < KINDS; ++k)            /* the wheels over the rest */
-        for (int i = 0; i < 4; ++i) if (s_laid[i][k].on) out[n++] = s_laid[i][k].out;
+        for (int i = 0; i < 4; ++i) if (s_laid[i][k].on && n < PSX_MOD_WINDOW_PICTURES - (k != WAIT)) out[n++] = s_laid[i][k].out;
     return n;
 }
 
@@ -306,8 +326,8 @@ static const char* const k_power[4][13] = {
     {"......#......", ".....###.....", "....#####....", "...#######...", "...#######...", "...#######...", "...#######...",
      "..#########..", "..#########..", ".###########.", "#############", ".....###.....", "......#......"}};
 static const uint8_t k_power_rgb[4][3] = {{150, 90, 230}, {255, 170, 0}, {225, 50, 40}, {60, 150, 60}};
-#define POWER_D 15.0f                /* rows, a disc */
-#define POWER_W 34.0f                /* ... with its seconds */
+#define POWER_D 20.0f                /* rows, a disc */
+#define POWER_W 45.0f                /* ... with its seconds */
 static int power_left(int i, int kind, int* all) {
     const uint32_t a = tj_actor(i);
     *all = kind == 3 ? 900 : 600;
@@ -510,11 +530,149 @@ static void powers_inside(int i, float x0, float x1, float vy, float row, float 
     place_powers(i, right ? x1 - in : x0 + in, vy + ((float)tj_hud_y(22) - 8.0f) * row, 1.1f * size * row, right);
 }
 
+static uint8_t* file_part(const char* name, size_t from, size_t least_size, size_t* size) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s/RESOURCE/%s", tj_data_folder(), name);
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    const long all = ftell(f);
+    uint8_t* d = NULL;
+    if (all > 0 && (size_t)all >= from + least_size) {
+        *size = (size_t)all - from;
+        d = malloc(*size);
+        if (d && (fseek(f, (long)from, SEEK_SET) || fread(d, 1, *size, f) != *size)) { free(d); d = NULL; }
+    }
+    fclose(f);
+    return d;
+}
+/* the letters from the files, for what is written before a match's code is in the memory */
+static void file_letters(int on) {
+    if (!on) {
+        free(s_file.inf); free(s_file.ovl); free(s_file.vram);
+        memset(&s_file, 0, sizeof s_file);
+    } else if (!s_file.vram && tj_data_folder()[0]) {
+        size_t n, sheet_size, size;
+        uint8_t *inf = file_part("GRAPHICS/GAME/ONE.INF", 0, 16u * 256u, &n), *sheet = file_part("GRAPHICS/GAME/ONE512.BOT", 0, 1024u * 256u, &sheet_size);
+        uint8_t* ovl = file_part("GAME.OVL", 0, 0x8006A698u - OVERLAY + 256u, &size);
+        uint16_t* v = calloc(1024u * 512u, 2);
+        if (inf && sheet && ovl && v) {
+            for (int y = 0; y < 256; ++y) memcpy(v + (256 + y) * 1024 + 512, sheet + 1024 * y, 1024);
+            s_file.inf = inf; s_file.ovl = ovl; s_file.size = size; s_file.letters = ovl + (0x8006A698u - OVERLAY);
+            s_file.vram = v; s_file.pictures = (uint32_t)(n / 16u);
+        } else { free(inf); free(ovl); free(v); }
+        free(sheet);
+    }
+}
+
+/* the menu's window: blue, with a dark edge */
+static void panel(Canvas* c, float u) {
+    box(c, 0, 0, (float)c->w, (float)c->h, 0x000000u);
+    box(c, 1.5f * u, 1.5f * u, (float)c->w - 3.0f * u, (float)c->h - 3.0f * u, 0x0078A5u);
+}
+/* a page of options of this PC's alone, over the menu (tomjerry_settings.c) */
+static int page_box(void) {
+    static TjLocalPage p;
+    if (!tj_local_page(&p)) return 0;
+    file_letters(1);
+    const float ph = s_rect[3] > 0 ? (float)s_rect[3] : (float)s_wh, u = ph / 240.0f, w = least(306.0f * u, (float)s_ww * 0.98f), h = 192.0f * u;
+    Canvas c;
+    if (!lay(&s_laid[0][WAIT], hash(14695981039346656037ull, &p, sizeof p), ((float)s_ww - w) / 2.0f, (float)s_rect[1] + 24.0f * u, w, h, &c)) return 1;
+    panel(&c, u);
+    words(&c, p.title, w / 2.0f, 7.0f * u, least(10.0f * u, (w - 16.0f * u) / (float)(strlen(p.title) + 1u)), 14.0f * u, 0x30D8FFu);
+    for (int i = 0; i < p.rows; ++i) {
+        const float a = (float)strlen(p.label[i]), b = (float)strlen(p.value[i]), y = (27.0f + 16.2f * (float)i) * u;
+        const float cw = least(8.0f * u, (w - 24.0f * u) / (a + b + 2.0f));
+        const uint32_t rgb = i == p.sel ? 0xB0A0FFu : 0x30D8FFu;
+        words(&c, p.label[i], 12.0f * u + cw * a / 2.0f, y, cw, 11.5f * u, rgb);
+        words(&c, p.value[i], w - 12.0f * u - cw * b / 2.0f, y, cw, 11.5f * u, rgb);
+    }
+    return 1;
+}
+
+/* ---- the wait before a match (tomjerry_ready.c), and before a session starts -------------------------------------- */
+static void wait_box(void) {
+    static const char* const k_say[7][3] = {       /* EN FR DE ES IT NL DA */
+        {"LOADING", "PRESS %c TO START", "WAITING FOR"}, {"CHARGEMENT", "APPUIE SUR %c", "EN ATTENTE DE"},
+        {"LADEN", "%c ZUM STARTEN", "WARTEN AUF"}, {"CARGANDO", "PULSA %c PARA EMPEZAR", "ESPERANDO A"},
+        {"CARICAMENTO", "PREMI %c PER INIZIARE", "IN ATTESA DI"}, {"LADEN", "DRUK OP %c OM TE STARTEN", "WACHTEN OP"},
+        {"INDLAESER", "TRYK %c FOR AT STARTE", "VENTER PAA"}};
+    TjReady r;
+    const int start = tj_start_shown(&r);      /* the session's, in the menu */
+    if (!start) {
+        const int page = page_box();
+        if (!page && s_file.vram) file_letters(0);
+        if (page || !tj_ready_shown(&r)) return;
+    } else file_letters(1);
+    const uint32_t lang = rw(LANGUAGE);
+    const char* const* say = k_say[lang < 7u ? lang : 0u];
+    const int online = start || tj_online_playing(), own = tj_online_slot(), n = start ? tj_online_players() : tj_ready_players();
+    char line[96] = "", who[4][16];
+    memset(who, 0, sizeof who);
+    if (!r.all) { if (!online) snprintf(line, sizeof line, "%s %d%%", say[0], r.percent[0]); else if (start) snprintf(line, sizeof line, "%s", say[0]); }
+    else if (!online || !own) snprintf(line, sizeof line, say[1], tj_button_letter(0) ? tj_button_letter(0) : 'X');
+    else {                                       /* online the host's X is for all */
+        char name[16];
+        tj_online_name(0, name, sizeof name);
+        snprintf(line, sizeof line, "%s %s", say[2], name);
+    }
+    for (int i = 0; online && i < n; ++i) if (!tj_online_lost(i)) tj_online_name(i, who[i], sizeof who[i]);
+    const float ph = s_rect[3] > 0 ? (float)s_rect[3] : (float)s_wh, u = ph / 240.0f, top = (float)s_rect[1];
+    const int pics = tj_button_pictures();
+    const uint64_t from = hash(14695981039346656037ull, &pics, sizeof pics);
+    Canvas c;
+    if (start) {                     /* all in one window in the middle of the menu */
+        const float w = least(270.0f * u, (float)s_ww * 0.96f), row = 19.0f * u, h = row * (float)n + 42.0f * u;
+        const uint64_t key = hash(hash(hash(from, who, sizeof who), r.percent, sizeof r.percent), line, sizeof line);
+        if (!lay(&s_laid[0][WAIT], key, ((float)s_ww - w) / 2.0f, top + 116.0f * u - h / 2.0f, w, h, &c)) return;
+        panel(&c, u);
+        for (int i = 0; i < n; ++i) {
+            char p[8] = "";
+            const float len = (float)strlen(who[i]), y = 10.0f * u + row * (float)i;
+            if (!who[i][0]) continue;
+            if (r.percent[i] >= 0) snprintf(p, sizeof p, "%d%%", r.percent[i]);
+            words(&c, who[i], 14.0f * u + 10.0f * u * len / 2.0f, y, 10.0f * u, 13.0f * u, 0xF0F0F0u);
+            words(&c, p, w - 14.0f * u - 10.0f * u * (float)strlen(p) / 2.0f, y, 10.0f * u, 13.0f * u, r.percent[i] >= 100 ? 0x50E860u : 0x30D8FFu);
+        }
+        const float cw = least(10.0f * u, (w - 16.0f * u) / (float)(strlen(line) + 1u));
+        words(&c, line, w / 2.0f, h - 25.0f * u, cw, cw * 1.4f, 0x30D8FFu);
+        return;
+    }
+    /* the players one under the other, at the left of the disc (the picture is 4:3); green: all there */
+    if (online) {
+        const float row = 28.0f * u, w = 90.0f * u, h = row * (float)n;
+        const float x = (float)s_ww / 2.0f - 153.0f * u;
+        uint64_t key = hash(hash(from, who, sizeof who), r.percent, sizeof r.percent);
+        if (lay(&s_laid[1][WAIT], key, x < 0.0f ? 0.0f : x, top + 142.0f * u - h / 2.0f, w, h, &c))
+            for (int i = 0; i < n; ++i) {
+                char p[8];
+                const float len = (float)strlen(who[i]), cw = least(9.0f * u, (w - 6.0f * u) / (len > 1.0f ? len : 1.0f)), y = row * (float)i + 1.5f * u;
+                if (!who[i][0]) continue;
+                snprintf(p, sizeof p, "%d%%", r.percent[i]);
+                words(&c, who[i], 3.0f * u + cw * len / 2.0f, y, cw, 11.0f * u, 0xF0F0F0u);
+                words(&c, p, 3.0f * u + 7.5f * u * (float)strlen(p) / 2.0f, y + 12.5f * u, 7.5f * u, 10.0f * u, r.percent[i] >= 100 ? 0x50E860u : 0x30D8FFu);
+            }
+    }
+    /* what to do, under the disc */
+    const float w = least(280.0f * u, (float)s_ww * 0.96f), h = 34.0f * u;
+    const uint64_t key = hash(hash(from, line, sizeof line), &r.all, sizeof r.all);
+    if (!line[0] || !lay(&s_laid[0][WAIT], key, ((float)s_ww - w) / 2.0f, top + 205.0f * u, w, h, &c)) return;
+    const float cw = least(11.0f * u, (w - 8.0f * u) / (float)strlen(line));
+    words(&c, line, w / 2.0f, (r.all ? 10.0f : 2.0f) * u, cw, cw * 1.45f, 0x30D8FFu);
+    if (!r.all) {
+        const float bw = 176.0f * u, x = (w - bw) / 2.0f;
+        box(&c, x, 22.0f * u, bw, 9.0f * u, 0x101010u);
+        box(&c, x + 1.5f * u, 23.5f * u, bw - 3.0f * u, 6.0f * u, 0x104A60u);
+        box(&c, x + 1.5f * u, 23.5f * u, (bw - 3.0f * u) * (float)r.percent[0] / 100.0f, 6.0f * u, 0xFFC020u);
+    }
+}
+
 static void outside_vblank(void) {
     static uint32_t seen;
     extern int psx_modrb_resimulating(void);
     if (psx_modrb_resimulating()) return;
     for (int i = 0; i < 4; ++i) for (int k = 0; k < KINDS; ++k) s_laid[i][k].on = 0;
+    if (s_wh >= 64) wait_box();
     if (!tj_match_shown() || s_wh < 64) {
         /* as the match closes, the picture made before is still to be shown: the game's own
          * HUD in it stays hidden (it was seen for one picture) */
@@ -527,6 +685,11 @@ static void outside_vblank(void) {
     seen = rw(STEPS);
     char option[16];
     const int want = !psx_mod_option_value(PACKAGE, "widescreen", "hud_place", option, sizeof option) || strcmp(option, "picture");
+    if (tj_watch_top() && tj_top_shown()) {            /* the level from above fills the picture: the names have the health with them */
+        s_on = 0;
+        tj_ticker_outside(0);
+        return;
+    }
     const int n = tj_players(), own = tj_online_view(), online = tj_online_playing(), paused = tj_match_paused();
     const float px = (float)s_rect[0], py = (float)s_rect[1], pw = (float)s_rect[2], ph = (float)s_rect[3], row = ph / 240.0f;
     const float size = (float)tj_hud_y(240) / 240.0f;          /* the HUD's size, as chosen */
@@ -646,22 +809,6 @@ static void outside_vblank(void) {
 }
 
 /* ---- the percentage while the textures are put on the card, before the game ---------- */
-static uint8_t* file_part(const char* name, size_t from, size_t least_size, size_t* size) {
-    char path[1200];
-    snprintf(path, sizeof path, "%s/RESOURCE/%s", tj_data_folder(), name);
-    FILE* f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    const long all = ftell(f);
-    uint8_t* d = NULL;
-    if (all > 0 && (size_t)all >= from + least_size) {
-        *size = (size_t)all - from;
-        d = malloc(*size);
-        if (d && (fseek(f, (long)from, SEEK_SET) || fread(d, 1, *size, f) != *size)) { free(d); d = NULL; }
-    }
-    fclose(f);
-    return d;
-}
 static int s_percent = -1;
 static int startup_pictures(PSXModWindowPicture* out, int ww, int wh, const int rect[4]) {
     s_ww = ww; s_wh = wh;
@@ -683,21 +830,10 @@ static int startup_pictures(PSXModWindowPicture* out, int ww, int wh, const int 
     return 1;
 }
 static void startup_show(int percent) {
-    if (percent >= 0 && !s_file.vram && tj_data_folder()[0]) {
-        size_t n, sheet_size, letters_size;
-        uint8_t *inf = file_part("GRAPHICS/GAME/ONE.INF", 0, 16u * 256u, &n), *sheet = file_part("GRAPHICS/GAME/ONE512.BOT", 0, 1024u * 256u, &sheet_size);
-        uint8_t* letters = file_part("GAME.OVL", 0x8006A698u - 0x8003BD40u, 256u, &letters_size);
-        uint16_t* v = calloc(1024u * 512u, 2);
-        if (inf && sheet && letters && v) {
-            for (int y = 0; y < 256; ++y) memcpy(v + (256 + y) * 1024 + 512, sheet + 1024 * y, 1024);
-            s_file.inf = inf; s_file.letters = letters; s_file.vram = v; s_file.pictures = (uint32_t)(n / 16u);
-        } else { free(inf); free(letters); free(v); }
-        free(sheet);
-    }
+    if (percent >= 0) file_letters(1);
     s_percent = percent;
     if (percent < 0) {
-        free(s_file.inf); free(s_file.letters); free(s_file.vram);
-        memset(&s_file, 0, sizeof s_file);
+        file_letters(0);
         memset(&s_laid[0][MESSAGE].key, 0, sizeof s_laid[0][MESSAGE].key);
         s_laid[0][MESSAGE].on = 0;
     }

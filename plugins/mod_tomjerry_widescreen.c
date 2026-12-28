@@ -180,6 +180,11 @@ static void scale_health_bars(void) {
                 if (cur[f] != s_bar_shadow[slot].ours[f])
                     s_bar_shadow[slot].orig[f] = cur[f];
             }
+            /* The game writes the height and the thickness once, at the match's start, the same for
+             * everybody. After a save state loaded into a game just started (or the host's match sent
+             * to a guest) what is there is already ours, and was made smaller a second time: the bar
+             * stood behind the portrait. */
+            if (cur[3]) { s_bar_shadow[slot].orig[1] = 50; s_bar_shadow[slot].orig[3] = 8; }
             const int16_t* o = s_bar_shadow[slot].orig;
             int edge = hud_edge_for_x(o[0]);
             int32_t x0 = scale_x(o[0], edge), x1 = scale_x(o[0] + o[2], edge);
@@ -661,7 +666,12 @@ static int ticker_filter(struct CPUState* cpu, uint32_t address) {
     (void)cpu; (void)address;
     if (!hud_overlay_resident() || psx_mod_read_word(TICKER_FN) != TICKER_W0 || psx_mod_read_word(TICKER_OFF)) return 0;
     int n = 0;
-    for (uint8_t c; n < 95 && (c = psx_mod_read_byte(TICKER_TEXT + (uint32_t)n)) != 0; ++n) s_ticker.text[n] = (char)c;
+    for (uint8_t c; n < 95 && (c = psx_mod_read_byte(TICKER_TEXT + (uint32_t)n)) != 0; ++n) {
+        /* The game's letters hold a picture for the small a with the accent, none for the capital
+         * ("AUMENTO VELOCITA'"): it read past their end, where every PC has something else. */
+        if (c == 0xC0u) psx_mod_write_byte(TICKER_TEXT + (uint32_t)n, 0xE0u);
+        s_ticker.text[n] = (char)(c == 0xE0u ? 0xC0u : c);
+    }
     s_ticker.text[n] = 0; s_ticker.n = n; s_ticker.next = 0;
     s_ticker.x = (int32_t)psx_mod_read_word(TICKER_X);
     s_ticker.born = s_vblank;
@@ -1032,6 +1042,17 @@ static void tomjerry_widescreen_activate(void) {
     }
     memset(s_bar_shadow, 0, sizeof s_bar_shadow);
     memset(s_dispenv, 0, sizeof s_dispenv);
+    {   /* What it remembers is written in the game's memory with the next picture: online it goes
+         * with the host's game and back with a rollback. A PC that had played before remembered
+         * other places than one just started: the menus differed at every check, for good. */
+        static int shared;
+        if (!shared && !getenv("TJ_ONLINE_OLD_MENU")) tj_state_add_more(s_dispenv, sizeof s_dispenv);
+        shared = 1;
+    }
+    if (getenv("TJ_ONLINE_PLAYED")) {   /* test: as after a match played before */
+        s_dispenv[0].env = 0x80064164u; s_dispenv[0].shift = 8; s_dispenv[0].last_y = 8;
+        s_dispenv[1].env = 0x800641D4u; s_dispenv[1].shift = 8; s_dispenv[1].last_y = 8;
+    }
     s_hud_tag_next = 0;
     s_vblank = 0;
     (void)psx_mod_set_fixed_display_aspect(num, den);
